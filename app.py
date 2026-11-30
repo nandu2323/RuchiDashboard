@@ -72,11 +72,9 @@ conn = st.connection("gsheets", type=GSheetsConnection)
 
 
 def standardize_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
-  """Cleans column headers, dates, numeric values, and optional dimensions."""
   df = raw_df.dropna(how="all").copy()
   df.columns = [str(c).strip() for c in df.columns]
 
-  # Map flexible column names to canonical fields
   col_map = {}
   for col in df.columns:
     low = col.lower()
@@ -117,7 +115,6 @@ def standardize_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
 
   df = df.rename(columns=col_map)
 
-  # Ensure required columns exist with sensible defaults if omitted in sheet
   if "Date" not in df.columns:
     st.error(
         "Your Google Sheet must contain a 'Date' column. Found columns:"
@@ -159,20 +156,15 @@ def standardize_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_live_data(worksheet_name: str = "MasterData") -> pd.DataFrame:
-  # ttl="5m" refreshes automatically every 5 minutes; manual button clears cache immediately
   raw = conn.read(worksheet=worksheet_name, ttl="5m")
   return standardize_dataframe(raw)
 
 
 # -----------------------------------------------------------------------------
-# 4. Sidebar Controls (Sync, Filters & Excel Export)
+# 4. Sidebar Controls (Sync & Filters)
 # -----------------------------------------------------------------------------
 with st.sidebar:
-  st.image(
-      "https://img.icons8.com/fluency/96/combo-chart.png", width=48
-  )
   st.subheader("Data Sync & Controls")
-
   if st.button(
       "🔄 Sync Latest Sheet Now", use_container_width=True, type="primary"
   ):
@@ -180,7 +172,8 @@ with st.sidebar:
     st.rerun()
 
   st.caption(
-      f"Auto-syncs every 5 mins • Last loaded: {datetime.now().strftime('%d %b %Y, %I:%M %p')}"
+      "Auto-syncs every 5 mins • Last loaded:"
+      f" {datetime.now().strftime('%d %b %Y, %I:%M %p')}"
   )
   st.divider()
 
@@ -196,7 +189,6 @@ with st.sidebar:
   selected_entity = st.selectbox("Entity / Unit", entities, index=0)
   selected_rep = st.selectbox("Sales Representative (REP)", reps, index=0)
 
-# Apply entity & REP filters across full history (needed for 18-month trends)
 hist_df = df.copy()
 if selected_entity != "All Entities":
   hist_df = hist_df[hist_df["Entity"] == selected_entity]
@@ -216,7 +208,6 @@ if not month_df.empty:
 else:
   latest_data_day = datetime.now().day
 
-# If reviewing a past completed month, elapsed days = full month
 now = datetime.now()
 if (sel_year, sel_month_num) < (now.year, now.month):
   elapsed_days = days_in_month
@@ -224,15 +215,10 @@ else:
   elapsed_days = max(1, min(latest_data_day, days_in_month))
 
 pro_rata_ratio = elapsed_days / days_in_month
-
 actual_sales = month_df["Sales"].sum()
 
-# Handle monthly target whether entered per row or once per Entity/REP/Month
 if month_df["Target"].sum() > 0:
-  # Check if Target is repeated across daily rows for the same Entity/REP
-  unique_targets = (
-      month_df.groupby(["Entity", "REP"])["Target"].max().sum()
-  )
+  unique_targets = month_df.groupby(["Entity", "REP"])["Target"].max().sum()
   total_row_targets = month_df["Target"].sum()
   monthly_target = (
       unique_targets
@@ -328,10 +314,9 @@ with tab_summary:
           {"Sales": 0.0}
       )
       pace_df["Cumulative Actual"] = pace_df["Sales"].cumsum()
-      # Mask future dates beyond elapsed_days so cumulative line stops cleanly
-      pace_df.loc[pace_df["Date"].dt.day > elapsed_days, "Cumulative Actual"] = (
-          np.nan
-      )
+      pace_df.loc[
+          pace_df["Date"].dt.day > elapsed_days, "Cumulative Actual"
+      ] = np.nan
       pace_df["Target Pace"] = np.linspace(
           monthly_target / days_in_month, monthly_target, days_in_month
       )
@@ -375,10 +360,7 @@ with tab_summary:
           .sort_values("Date")
       )
       fig_bar = px.bar(
-          daily_bar,
-          x="Date",
-          y="Sales",
-          color_discrete_sequence=["#2E86C1"],
+          daily_bar, x="Date", y="Sales", color_discrete_sequence=["#2E86C1"]
       )
       if monthly_target > 0:
         fig_bar.add_hline(
@@ -409,16 +391,8 @@ with tab_entity:
         .sort_values("Actual_Sales", ascending=False)
     )
     ent_grp["Pro_Rata_Target"] = ent_grp["Monthly_Target"] * pro_rata_ratio
-    ent_grp["Achievement_%"] = np.where(
-        ent_grp["Monthly_Target"] > 0,
-        ent_grp["Actual_Sales"] / ent_grp["Monthly_Target"] * 100,
-        0.0,
-    )
-    ent_grp["Pro_Rata_Pace_%"] = np.where(
-        ent_grp["Pro_Rata_Target"] > 0,
-        ent_grp["Actual_Sales"] / ent_grp["Pro_Rata_Target"] * 100,
-        0.0,
-    )
+    ent_grp["Achievement_%"] = np.where(ent_grp["Monthly_Target"] > 0, ent_grp["Actual_Sales"] / ent_grp["Monthly_Target"] * 100, 0.0)
+    ent_grp["Pro_Rata_Pace_%"] = np.where(ent_grp["Pro_Rata_Target"] > 0, ent_grp["Actual_Sales"] / ent_grp["Pro_Rata_Target"] * 100, 0.0)
 
     c1, c2 = st.columns([2, 3])
     with c1:
@@ -461,10 +435,137 @@ with tab_rep:
         .sort_values("Actual_Sales", ascending=False)
     )
     rep_grp["Pro_Rata_Target"] = rep_grp["Monthly_Target"] * pro_rata_ratio
-    rep_grp["Target_Ach_%"] = np.where(
-        rep_grp["Monthly_Target"] > 0,
-        rep_grp["Actual_Sales"] / rep_grp["Monthly_Target"] * 100,
-        0.0,
+    rep_grp["Target_Ach_%"] = np.where(rep_grp["Monthly_Target"] > 0, rep_grp["Actual_Sales"] / rep_grp["Monthly_Target"] * 100, 0.0)
+    rep_grp["Pace_%"] = np.where(rep_grp["Pro_Rata_Target"] > 0, rep_grp["Actual_Sales"] / rep_grp["Pro_Rata_Target"] * 100, 0.0)
+
+    fig_rep = px.bar(
+        rep_grp,
+        x="REP",
+        y=["Actual_Sales", "Pro_Rata_Target"],
+        barmode="group",
+        title="REP Actual Sales vs. Pro-Rata Target",
+        labels={"value": "Amount (₹)", "variable": "Metric"},
     )
-    rep_grp["Pace_%"] = np.where(
-        rep_grp["Pro_Rata_Target"] > 0,
+    st.plotly_chart(fig_rep, use_container_width=True)
+
+    st.dataframe(
+        rep_grp.style.format({
+            "Actual_Sales": "₹{:,.0f}",
+            "Monthly_Target": "₹{:,.0f}",
+            "Pro_Rata_Target": "₹{:,.0f}",
+            "Median_Ticket": "₹{:,.0f}",
+            "Target_Ach_%": "{:.1f}%",
+            "Pace_%": "{:.1f}%",
+        }),
+        use_container_width=True,
+        hide_index=True,
+    )
+  else:
+    st.info("No REP records available for the selected filters.")
+
+# --- TAB 4: 18-Month Historical Trends & Outlet Median Indicators ---
+with tab_trends:
+  st.subheader("18-Month Historical Sales Trend & Outlet Momentum")
+  cutoff_date = pd.Timestamp(selected_month + "-01") - pd.DateOffset(months=17)
+  trend_df = hist_df[hist_df["MonthStart"] >= cutoff_date].copy()
+
+  if not trend_df.empty:
+    monthly_hist = (
+        trend_df.groupby(["YearMonth", "MonthStart"], as_index=False)
+        .agg(Total_Sales=("Sales", "sum"), Median_Sale=("Sales", "median"))
+        .sort_values("MonthStart")
+    )
+
+    fig_18m = go.Figure()
+    fig_18m.add_trace(
+        go.Bar(
+            x=monthly_hist["YearMonth"],
+            y=monthly_hist["Total_Sales"],
+            name="Monthly Total Sales",
+            marker_color="#1B365D",
+        )
+    )
+    fig_18m.add_trace(
+        go.Scatter(
+            x=monthly_hist["YearMonth"],
+            y=monthly_hist["Total_Sales"].rolling(3, min_periods=1).mean(),
+            name="3-Month Moving Avg",
+            line=dict(color="#E67E22", width=3),
+        )
+    )
+    fig_18m.update_layout(
+        height=380,
+        title="18-Month Rolling Sales Performance",
+        yaxis_title="Sales (₹)",
+        hovermode="x unified",
+    )
+    st.plotly_chart(fig_18m, use_container_width=True)
+
+    st.subheader("Outlet / Party Median Benchmark & Trend Indicator")
+    outlet_monthly = trend_df.groupby(["Outlet", "YearMonth"], as_index=False)["Sales"].sum()
+    outlet_stats = outlet_monthly.groupby("Outlet", as_index=False).agg(
+        Months_Active=("YearMonth", "nunique"),
+        Historical_Median_Monthly=("Sales", "median"),
+        Total_18M_Sales=("Sales", "sum"),
+    )
+    curr_outlet = (
+        month_df.groupby("Outlet", as_index=False)["Sales"]
+        .sum()
+        .rename(columns={"Sales": "Selected_Month_Sales"})
+    )
+    outlet_summary = outlet_stats.merge(curr_outlet, on="Outlet", how="left").fillna({"Selected_Month_Sales": 0.0})
+
+    outlet_summary["Variance_vs_Median_%"] = np.where(outlet_summary["Historical_Median_Monthly"] > 0, (outlet_summary["Selected_Month_Sales"] - outlet_summary["Historical_Median_Monthly"]) / outlet_summary["Historical_Median_Monthly"] * 100, 0.0)
+    outlet_summary["Trend_Indicator"] = np.where(outlet_summary["Selected_Month_Sales"] >= outlet_summary["Historical_Median_Monthly"], "🟢 Positive (Above Median)", "🔴 Negative (Below Median)")
+    outlet_summary = outlet_summary.sort_values("Selected_Month_Sales", ascending=False)
+
+    st.dataframe(
+        outlet_summary.style.format({
+            "Selected_Month_Sales": "₹{:,.0f}",
+            "Historical_Median_Monthly": "₹{:,.0f}",
+            "Total_18M_Sales": "₹{:,.0f}",
+            "Variance_vs_Median_%": "{:+.1f}%",
+        }),
+        use_container_width=True,
+        hide_index=True,
+    )
+  else:
+    st.info("Not enough historical data to compute 18-month trends.")
+
+# --- TAB 5: Daily Ledger & Multi-Sheet Excel Export ---
+with tab_ledger:
+  st.subheader(f"Filtered Transaction Ledger — {selected_month}")
+
+  def build_excel_report(ledger: pd.DataFrame, ent_table: pd.DataFrame, rep_table: pd.DataFrame) -> bytes:
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+      ledger.to_excel(writer, index=False, sheet_name="Daily_Ledger")
+      if not ent_table.empty:
+        ent_table.to_excel(writer, index=False, sheet_name="Entity_Summary")
+      if not rep_table.empty:
+        rep_table.to_excel(writer, index=False, sheet_name="REP_Performance")
+    return output.getvalue()
+
+  ent_export = month_df.groupby("Entity", as_index=False)["Sales"].sum() if not month_df.empty else pd.DataFrame()
+  rep_export = month_df.groupby(["REP", "Entity"], as_index=False)["Sales"].sum() if not month_df.empty else pd.DataFrame()
+
+  excel_bytes = build_excel_report(
+      month_df.drop(columns=["YearMonth", "MonthStart"], errors="ignore"),
+      ent_export,
+      rep_export,
+  )
+
+  st.download_button(
+      label="📥 Download Full Excel Performance Report (.xlsx)",
+      data=excel_bytes,
+      file_name=f"Ruchi_Group_Sales_Report_{selected_month}.xlsx",
+      mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      type="primary",
+  )
+
+  display_cols = [c for c in ["Date", "Entity", "REP", "Outlet", "Sales", "Target", "Qty"] if c in month_df.columns]
+  st.dataframe(
+      month_df[display_cols].sort_values("Date", ascending=False),
+      use_container_width=True,
+      hide_index=True,
+  )
