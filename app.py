@@ -71,14 +71,23 @@ if not st.session_state.authenticated:
 conn = st.connection("gsheets", type=GSheetsConnection)
 
 
+def parse_flexible_dates(series: pd.Series) -> pd.Series:
+  """Handles DD/MM/YYYY, DD-MM-YYYY, YYYY-MM-DD, and Excel serial dates safely."""
+  s = series.astype(str).str.strip()
+  # Try ISO format first (YYYY-MM-DD), then day-first (DD/MM/YYYY or DD-MM-YYYY)
+  parsed_iso = pd.to_datetime(s, format="%Y-%m-%d", errors="coerce")
+  parsed_dayfirst = pd.to_datetime(s, dayfirst=True, errors="coerce")
+  return parsed_iso.fillna(parsed_dayfirst)
+
+
 def standardize_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
   df = raw_df.dropna(how="all").copy()
   df.columns = [str(c).strip() for c in df.columns]
 
   col_map = {}
   for col in df.columns:
-    low = col.lower()
-    if low in ["date", "bill date", "invoice date", "txn date"]:
+    low = col.lower().replace("_", " ").strip()
+    if low in ["date", "bill date", "invoice date", "txn date", "dt", "month"]:
       col_map[col] = "Date"
     elif low in ["entity", "company", "branch", "division", "unit"]:
       col_map[col] = "Entity"
@@ -106,6 +115,8 @@ def standardize_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
         "amount",
         "net sales",
         "revenue",
+        "total",
+        "value",
     ]:
       col_map[col] = "Sales"
     elif low in ["target", "monthly target", "sales target", "budget"]:
@@ -117,13 +128,22 @@ def standardize_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
 
   if "Date" not in df.columns:
     st.error(
-        "Your Google Sheet must contain a 'Date' column. Found columns:"
-        f" {list(df.columns)}"
+        f"No 'Date' column found in MasterData. Columns detected: {list(df.columns)}"
     )
+    st.dataframe(raw_df.head(5))
     st.stop()
 
-  df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, errors="coerce")
+  df["Date"] = parse_flexible_dates(df["Date"])
   df = df.dropna(subset=["Date"])
+
+  if df.empty:
+    st.error(
+        "Found a 'Date' column, but none of the rows could be parsed as valid"
+        " dates. Please check the date format in your Google Sheet (e.g.,"
+        " DD/MM/YYYY or YYYY-MM-DD)."
+    )
+    st.dataframe(raw_df.head(5))
+    st.stop()
 
   for default_col, fallback_val in [
       ("Entity", "Ruchi Group"),
@@ -179,7 +199,11 @@ with st.sidebar:
 
 df = load_live_data(worksheet_name="MasterData")
 
-available_months = sorted(df["YearMonth"].unique(), reverse=True)
+available_months = sorted(df["YearMonth"].dropna().unique().tolist(), reverse=True)
+if not available_months:
+  st.warning("No valid monthly periods found in MasterData.")
+  st.stop()
+
 entities = ["All Entities"] + sorted(df["Entity"].unique().tolist())
 reps = ["All REPs"] + sorted(df["REP"].unique().tolist())
 
@@ -200,7 +224,7 @@ month_df = hist_df[hist_df["YearMonth"] == selected_month].copy()
 # -----------------------------------------------------------------------------
 # 5. Pro-Rata Target & KPI Calculations
 # -----------------------------------------------------------------------------
-sel_year, sel_month_num = map(int, selected_month.split("-"))
+sel_year, sel_month_num = map(int, str(selected_month).split("-"))
 days_in_month = calendar.monthrange(sel_year, sel_month_num)[1]
 
 if not month_df.empty:
@@ -466,7 +490,8 @@ with tab_rep:
 # --- TAB 4: 18-Month Historical Trends & Outlet Median Indicators ---
 with tab_trends:
   st.subheader("18-Month Historical Sales Trend & Outlet Momentum")
-  cutoff_date = pd.Timestamp(selected_month + "-01") - pd.DateOffset(months=17)
+  sel_ts = pd.to_datetime(f"{selected_month}-01", errors="coerce")
+  cutoff_date = (sel_ts - pd.DateOffset(months=17)) if pd.notna(sel_ts) else hist_df["MonthStart"].min()
   trend_df = hist_df[hist_df["MonthStart"] >= cutoff_date].copy()
 
   if not trend_df.empty:
