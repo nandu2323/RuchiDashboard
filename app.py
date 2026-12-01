@@ -21,14 +21,16 @@ html, body, [class*="css"] { font-family: 'Plus Jakarta Sans', sans-serif; }
 .hero-sub { font-size: 0.9rem; color: #CBD5E1; margin-top: 4px; }
 .hero-badge { background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.22); padding: 7px 15px; border-radius: 999px; font-size: 0.84rem; font-weight: 600; }
 .kpi-card { background: #FFF; border: 1px solid #E2E8F0; border-radius: 16px; padding: 16px 18px; box-shadow: 0 4px 14px rgba(15,23,42,0.04); height: 100%; }
-.kpi-lbl { font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #64748B; margin-bottom: 5px; }
-.kpi-val { font-size: 1.48rem; font-weight: 800; color: #0F172A; letter-spacing: -0.02em; }
-.pill { font-size: 0.8rem; font-weight: 600; margin-top: 8px; display: inline-block; padding: 3px 9px; border-radius: 999px; }
+.cat-card { background: linear-gradient(180deg, #FFFFFF 0%, #F8FAFC 100%); border: 1px solid #DBEAFE; border-left: 4px solid #1E3A8A; border-radius: 14px; padding: 14px 18px; box-shadow: 0 3px 10px rgba(15,23,42,0.03); }
+.kpi-lbl { font-size: 0.74rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #64748B; margin-bottom: 4px; }
+.kpi-val { font-size: 1.44rem; font-weight: 800; color: #0F172A; letter-spacing: -0.02em; }
+.pill { font-size: 0.78rem; font-weight: 600; margin-top: 7px; display: inline-block; padding: 3px 9px; border-radius: 999px; }
 .p-green { background: #DCFCE7; color: #15803D; }
 .p-amber { background: #FEF3C7; color: #B45309; }
 .p-red   { background: #FEE2E2; color: #B91C1C; }
 .p-slate { background: #F1F5F9; color: #475569; }
-.track { width: 100%; height: 7px; background: #E2E8F0; border-radius: 999px; overflow: hidden; margin-top: 10px; }
+.p-blue  { background: #DBEAFE; color: #1E40AF; }
+.track { width: 100%; height: 7px; background: #E2E8F0; border-radius: 999px; overflow: hidden; margin-top: 9px; }
 .fill { height: 100%; border-radius: 999px; }
 .u-card { background: #FFF; border: 1px solid #E2E8F0; border-radius: 15px; padding: 15px 17px; box-shadow: 0 2px 10px rgba(15,23,42,0.03); margin-bottom: 14px; }
 .u-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
@@ -42,6 +44,23 @@ html, body, [class*="css"] { font-family: 'Plus Jakarta Sans', sans-serif; }
 .stTabs [aria-selected="true"] { background: #FFF !important; color: #0F172A !important; box-shadow: 0 2px 6px rgba(15,23,42,0.08); }
 </style>
 """, unsafe_allow_html=True)
+
+# --- Business Category Mapping ---
+CATEGORY_MAP = {
+    "Ruchi Packaging": "Manufacturing",
+    "Rana Packers": "Manufacturing",
+    "Ammaa Traders": "Trading",
+    "SG Wholesale": "Trading",
+    "Chemicoat Chennai": "Trading",
+    "Chemicoat Sivakasi": "Trading",
+    "Chemicoat Offset": "Trading",
+    "SG Retail": "Retail",
+    "Vijaya Retail": "Retail",
+}
+CATEGORIES = ["Manufacturing", "Trading", "Retail"]
+
+def get_category(unit_name):
+    return CATEGORY_MAP.get(str(unit_name).strip(), "Other")
 
 # --- Indian Number Formatter ---
 def fmt_ind(val, dec=0, prefix="", plus=False):
@@ -117,10 +136,12 @@ def load_sheets():
     tm = conn.read(worksheet="Target Master", ttl=60).dropna(how="all").copy()
     tm.columns = [str(c).strip() for c in tm.columns]
     tm["Unit Name"] = tm["Unit Name"].astype(str).str.strip()
+    tm["Category"] = tm["Unit Name"].map(get_category)
     aliases = {"Chemicoat Chennai": ["Chemicoat Chennai ", "Chemicoat Chennai"]}
     frames, diags = [], []
 
     for unit in tm["Unit Name"].unique():
+        cat = get_category(unit)
         df_u, matched = None, None
         for t in aliases.get(unit, [unit, f"{unit} "]):
             try:
@@ -131,7 +152,7 @@ def load_sheets():
             except Exception:
                 continue
         if df_u is None:
-            diags.append({"Unit": unit, "Tab": "❌ Not Found", "Sales Col": "-", "Rows": 0, "Total Sales": 0.0})
+            diags.append({"Entity": unit, "Category": cat, "Sheet Status": "❌ Tab Not Found", "Last Date Available": "—", "Last Non-Zero Sales Date": "—", "Rows": 0, "Total Sheet Sales": 0.0})
             continue
         df_u = df_u.dropna(how="all").copy()
         df_u.columns = [str(c).strip() for c in df_u.columns]
@@ -139,17 +160,21 @@ def load_sheets():
         s_col = next((c for c in df_u.columns if c.lower() in ["sales value", "sale value", "sales", "sale"]), None) or next((c for c in df_u.columns if "sale" in c.lower() and "unit" not in c.lower()), None)
         u_col = next((c for c in df_u.columns if "unit" in c.lower() or "qty" in c.lower()), None)
         if not d_col or not s_col:
-            diags.append({"Unit": unit, "Tab": f"⚠️ {matched}", "Sales Col": str(list(df_u.columns)), "Rows": len(df_u), "Total Sales": 0.0})
+            diags.append({"Entity": unit, "Category": cat, "Sheet Status": f"⚠️ '{matched}' Missing Cols", "Last Date Available": "—", "Last Non-Zero Sales Date": "—", "Rows": len(df_u), "Total Sheet Sales": 0.0})
             continue
         df_u["Date"] = parse_dates(df_u[d_col])
         df_u = df_u.dropna(subset=["Date"]).copy()
         df_u["Sales_INR"] = clean_num(df_u[s_col]).fillna(0.0)
         df_u["Sales_Units"] = clean_num(df_u[u_col]).fillna(0.0) if u_col else 0.0
-        df_u["Unit Name"], df_u["YearMonth"], df_u["Day"] = unit, df_u["Date"].dt.strftime("%Y-%m"), df_u["Date"].dt.day
-        diags.append({"Unit": unit, "Tab": f"✅ '{matched}'", "Sales Col": s_col, "Rows": len(df_u), "Total Sales": float(df_u["Sales_INR"].sum())})
-        frames.append(df_u[["Date", "YearMonth", "Day", "Unit Name", "Sales_INR", "Sales_Units"]])
+        df_u["Unit Name"], df_u["Category"], df_u["YearMonth"], df_u["Day"] = unit, cat, df_u["Date"].dt.strftime("%Y-%m"), df_u["Date"].dt.day
 
-    sales_df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["Date", "YearMonth", "Day", "Unit Name", "Sales_INR", "Sales_Units"])
+        last_dt = df_u["Date"].max().strftime("%d %b %Y") if not df_u.empty else "—"
+        nz_df = df_u[df_u["Sales_INR"] > 0]
+        last_nz_dt = nz_df["Date"].max().strftime("%d %b %Y") if not nz_df.empty else "No Sales > 0"
+        diags.append({"Entity": unit, "Category": cat, "Sheet Status": f"✅ '{matched}'", "Last Date Available": last_dt, "Last Non-Zero Sales Date": last_nz_dt, "Rows": len(df_u), "Total Sheet Sales": float(df_u["Sales_INR"].sum())})
+        frames.append(df_u[["Date", "YearMonth", "Day", "Unit Name", "Category", "Sales_INR", "Sales_Units"]])
+
+    sales_df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["Date", "YearMonth", "Day", "Unit Name", "Category", "Sales_INR", "Sales_Units"])
     inf_yr = int(sales_df["Date"].dt.year.mode().iloc[0]) if not sales_df.empty else datetime.now().year
     tm["Date"] = parse_dates(tm["Date"], fallback_year=inf_yr)
     tm = tm.dropna(subset=["Date"])
@@ -162,16 +187,16 @@ with st.spinner("Syncing live Google Sheets..."):
     tm_df, sales_df, diag_df = load_sheets()
 
 # --- Hero & Filter Strip ---
-st.markdown(f'<div class="hero"><div><div class="hero-title">Ruchi Group — Sales & Target Command</div><div class="hero-sub">Real-time multi-entity target pacing, daily run-rate intelligence & volume tracking</div></div><div class="hero-badge">🟢 Live Sync • {tm_df["Unit Name"].nunique()} Entities</div></div>', unsafe_allow_html=True)
+st.markdown(f'<div class="hero"><div><div class="hero-title">Ruchi Group — Sales & Target Command</div><div class="hero-sub">Manufacturing • Trading • Retail — Multi-entity pacing & revenue intelligence</div></div><div class="hero-badge">🟢 Live Sync • {tm_df["Unit Name"].nunique()} Entities</div></div>', unsafe_allow_html=True)
 
 m_opts = tm_df[["YearMonth", "MonthName"]].drop_duplicates().sort_values("YearMonth", ascending=False)
 m_opts["Label"] = np.where(m_opts["MonthName"].duplicated(keep=False), m_opts["MonthName"] + " (" + m_opts["YearMonth"].str[:4] + ")", m_opts["MonthName"])
 m_map = dict(zip(m_opts["Label"], m_opts["YearMonth"]))
 
 with st.container(border=True):
-    c1, c2, c3, c4 = st.columns([1.5, 1.8, 2.7, 1.0])
+    c1, c2, c3, c4, c5 = st.columns([1.3, 1.4, 1.6, 2.3, 0.9])
     with c1:
-        sel_m_lbl = st.selectbox("📅 Target Month", list(m_map.keys()), index=0)
+        sel_m_lbl = st.selectbox("📅 Month", list(m_map.keys()), index=0)
         sel_ym = m_map[sel_m_lbl]
     sel_yr, sel_mo = map(int, sel_ym.split("-"))
     days_in_mo = calendar.monthrange(sel_yr, sel_mo)[1]
@@ -181,23 +206,25 @@ with st.container(border=True):
     def_cut = min(now.day, days_in_mo) if (sel_yr, sel_mo) == (now.year, now.month) else (int(nz_days.max()) if not nz_days.empty else days_in_mo)
 
     with c2:
-        sel_unit = st.selectbox("🏢 Business Entity", ["All Group Entities"] + tm_df[tm_df["YearMonth"] == sel_ym]["Unit Name"].tolist())
+        sel_cat = st.selectbox("🏷️ Category", ["All Categories"] + CATEGORIES, index=0)
     with c3:
-        cutoff = st.slider(f"⏱️ Pro-Rata Cut-Off Day (Day 1 to Day {days_in_mo})", 1, days_in_mo, def_cut)
+        avail_units_df = tm_df[tm_df["YearMonth"] == sel_ym]
+        if sel_cat != "All Categories":
+            avail_units_df = avail_units_df[avail_units_df["Category"] == sel_cat]
+        sel_unit = st.selectbox("🏢 Entity", ["All Entities"] + avail_units_df["Unit Name"].tolist())
     with c4:
+        cutoff = st.slider(f"⏱️ Cut-Off Day (Day 1 to Day {days_in_mo})", 1, days_in_mo, def_cut)
+    with c5:
         st.write("")
-        if st.button("🔄 Refresh", use_container_width=True, type="primary"):
+        if st.button("🔄 Sync", use_container_width=True, type="primary"):
             st.cache_data.clear()
             st.rerun()
 
-# --- Calculations ---
-m_targets = tm_df[tm_df["YearMonth"] == sel_ym].copy()
-if sel_unit != "All Group Entities":
-    m_targets = m_targets[m_targets["Unit Name"] == sel_unit]
-
-rows = []
-for _, r in m_targets.iterrows():
-    u, mt = r["Unit Name"], float(r["Sales Target"])
+# --- Compute Full-Month Summary Across All Entities First (For Category Cards) ---
+all_m_targets = tm_df[tm_df["YearMonth"] == sel_ym].copy()
+all_rows = []
+for _, r in all_m_targets.iterrows():
+    u, cat, mt = r["Unit Name"], r["Category"], float(r["Sales Target"])
     ut = float(r["Unit Target"]) if pd.notna(r["Unit Target"]) else np.nan
     us = m_sales[m_sales["Unit Name"] == u]
     uc = us[us["Day"] <= cutoff]
@@ -209,9 +236,17 @@ for _, r in m_targets.iterrows():
     u_f = float(us["Sales_Units"].sum()) if pd.notna(ut) else np.nan
     exp_u = (ut / days_in_mo) * cutoff if pd.notna(ut) else np.nan
     u_pace = (u_c / exp_u * 100) if (pd.notna(exp_u) and exp_u > 0) else np.nan
-    rows.append({"Unit": u, "M_Target": mt, "Exp_C": exp_c, "Ach_C": ach_c, "Var": ach_c - exp_c, "Pace": pace, "Ach_F": ach_f, "Full_P": full_p, "U_Target": ut, "Exp_U": exp_u, "Ach_U": u_c, "U_Pace": u_pace, "Full_U": u_f})
+    all_rows.append({"Unit": u, "Category": cat, "M_Target": mt, "Exp_C": exp_c, "Ach_C": ach_c, "Var": ach_c - exp_c, "Pace": pace, "Ach_F": ach_f, "Full_P": full_p, "U_Target": ut, "Exp_U": exp_u, "Ach_U": u_c, "U_Pace": u_pace, "Full_U": u_f})
 
-sdf = pd.DataFrame(rows)
+full_sdf = pd.DataFrame(all_rows)
+
+# Apply Category & Entity Filters
+sdf = full_sdf.copy()
+if sel_cat != "All Categories":
+    sdf = sdf[sdf["Category"] == sel_cat]
+if sel_unit != "All Entities":
+    sdf = sdf[sdf["Unit"] == sel_unit]
+
 g_mt, g_exp, g_ach = sdf["M_Target"].sum(), sdf["Exp_C"].sum(), sdf["Ach_C"].sum()
 g_var = g_ach - g_exp
 g_pace = (g_ach / g_exp * 100) if g_exp > 0 else 0.0
@@ -224,22 +259,54 @@ req_rr = max(0.0, g_mt - g_ach) / rem_days if rem_days > 0 else 0.0
 b_hex, p_cls, st_txt = status_meta(g_pace)
 fb_hex, fp_cls, _ = status_meta(g_full_p)
 v_cls = "p-green" if g_var >= 0 else "p-red"
+scope_lbl = sel_unit if sel_unit != "All Entities" else (sel_cat if sel_cat != "All Categories" else "Group Total")
 
 k1, k2, k3, k4, k5 = st.columns(5)
-k1.markdown(f'<div class="kpi-card"><div class="kpi-lbl">Monthly Target ({sel_m_lbl})</div><div class="kpi-val">{fmt_inr(g_mt)}</div><div class="pill p-slate">Avg: {fmt_inr(g_mt/days_in_mo)}/day</div><div class="track"><div class="fill" style="width:100%;background:#1E3A8A;"></div></div></div>', unsafe_allow_html=True)
+k1.markdown(f'<div class="kpi-card"><div class="kpi-lbl">{scope_lbl} Target ({sel_m_lbl})</div><div class="kpi-val">{fmt_inr(g_mt)}</div><div class="pill p-slate">Avg: {fmt_inr(g_mt/days_in_mo)}/day</div><div class="track"><div class="fill" style="width:100%;background:#1E3A8A;"></div></div></div>', unsafe_allow_html=True)
 k2.markdown(f'<div class="kpi-card"><div class="kpi-lbl">Expected (Day 1–{cutoff})</div><div class="kpi-val">{fmt_inr(g_exp)}</div><div class="pill p-slate">{cutoff}/{days_in_mo} days ({cutoff/days_in_mo*100:.0f}%)</div><div class="track"><div class="fill" style="width:{cutoff/days_in_mo*100:.1f}%;background:#64748B;"></div></div></div>', unsafe_allow_html=True)
 k3.markdown(f'<div class="kpi-card"><div class="kpi-lbl">Achieved (Day 1–{cutoff})</div><div class="kpi-val">{fmt_inr(g_ach)}</div><div class="pill {v_cls}">{fmt_inr_s(g_var)} vs Expected</div><div class="track"><div class="fill" style="width:{min(100,g_pace):.1f}%;background:{b_hex};"></div></div></div>', unsafe_allow_html=True)
 k4.markdown(f'<div class="kpi-card"><div class="kpi-lbl">Pro-Rata Pace (Day {cutoff})</div><div class="kpi-val">{g_pace:.1f}%</div><div class="pill {p_cls}">{st_txt} • {fmt_inr(g_ach/cutoff)}/day</div><div class="track"><div class="fill" style="width:{min(100,g_pace):.1f}%;background:{b_hex};"></div></div></div>', unsafe_allow_html=True)
 rem_lbl = f"Need {fmt_inr(req_rr)}/day ({rem_days}d left)" if rem_days > 0 else "Month Complete"
 k5.markdown(f'<div class="kpi-card"><div class="kpi-lbl">Full Month Achieved</div><div class="kpi-val">{fmt_inr(g_full)}</div><div class="pill {fp_cls}">{g_full_p:.1f}% • {rem_lbl}</div><div class="track"><div class="fill" style="width:{min(100,g_full_p):.1f}%;background:{fb_hex};"></div></div></div>', unsafe_allow_html=True)
 
+# --- Revenue by Business Category Strip ---
+st.markdown(f"<div style='font-size:0.84rem;font-weight:700;color:#475569;margin:14px 0 6px 2px;'>REVENUE BY BUSINESS CATEGORY (DAY 1 TO DAY {cutoff})</div>", unsafe_allow_html=True)
+tot_group_ach = full_sdf["Ach_C"].sum()
+cat_cols = st.columns(3)
+cat_icons = {"Manufacturing": "🏭", "Trading": "📦", "Retail": "🏪"}
+cat_accents = {"Manufacturing": "#1E3A8A", "Trading": "#0D9488", "Retail": "#7C3AED"}
+
+for idx, cat_name in enumerate(CATEGORIES):
+    cdf = full_sdf[full_sdf["Category"] == cat_name]
+    c_ach = cdf["Ach_C"].sum()
+    c_exp = cdf["Exp_C"].sum()
+    c_mt = cdf["M_Target"].sum()
+    c_full = cdf["Ach_F"].sum()
+    c_pace = (c_ach / c_exp * 100) if c_exp > 0 else 0.0
+    c_share = (c_ach / tot_group_ach * 100) if tot_group_ach > 0 else 0.0
+    _, c_pill, _ = status_meta(c_pace)
+    with cat_cols[idx]:
+        st.markdown(f"""
+        <div class="cat-card" style="border-left-color:{cat_accents[cat_name]};">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span style="font-size:0.88rem;font-weight:800;color:#1E293B;">{cat_icons[cat_name]} {cat_name}</span>
+                <span class="pill p-blue" style="margin:0;">{c_share:.1f}% of Total Revenue</span>
+            </div>
+            <div style="font-size:1.38rem;font-weight:800;color:#0F172A;margin-top:6px;">{fmt_inr(c_ach)}</div>
+            <div style="font-size:0.78rem;color:#64748B;margin-top:3px;">
+                Target: <b>{fmt_inr(c_mt)}</b> • Expected: <b>{fmt_inr(c_exp)}</b> • Full Mo: <b>{fmt_inr(c_full)}</b>
+            </div>
+            <span class="pill {c_pill}">{c_pace:.1f}% Pro-Rata Pace</span>
+        </div>
+        """, unsafe_allow_html=True)
+
 st.write("")
 
 # --- Tabs ---
-t1, t2, t3, t4, t5 = st.tabs(["📊 Executive Comparison", "🗂️ Unit Scorecards", "📈 Daily Velocity", "🏭 Volume Targets", "📋 Ledger & Export"])
+t1, t2, t3, t4, t5 = st.tabs(["📊 Executive Comparison", "🗂️ Entity Scorecards", "📈 Daily Velocity", "🏭 Volume Targets", "📋 Ledger & Export"])
 
 with t1:
-    cl, cr = st.columns([1.8, 1.2])
+    cl, cr = st.columns([1.75, 1.25])
     with cl:
         with st.container(border=True):
             st.markdown(f"**Expected vs. Achieved Sales by Entity (Day 1–{cutoff})**")
@@ -251,26 +318,27 @@ with t1:
             st.plotly_chart(fig, use_container_width=True)
     with cr:
         with st.container(border=True):
-            st.markdown(f"**Revenue Share (Day 1–{cutoff})**")
-            pie = sdf[sdf["Ach_C"] > 0]
-            if not pie.empty:
-                fig_p = px.pie(pie, names="Unit", values="Ach_C", hole=0.56, color_discrete_sequence=px.colors.qualitative.Bold)
-                fig_p.update_traces(textinfo="percent", customdata=[fmt_inr(v) for v in pie["Ach_C"]], hovertemplate="<b>%{label}</b><br>%{customdata} (%{percent})<extra></extra>")
-                fig_p.update_layout(height=410, margin=dict(l=10, r=10, t=10, b=10), legend=dict(orientation="h", y=-0.15))
+            st.markdown(f"**Category Revenue Split (Day 1–{cutoff})**")
+            cat_pie = full_sdf.groupby("Category", as_index=False)["Ach_C"].sum()
+            cat_pie = cat_pie[cat_pie["Ach_C"] > 0]
+            if not cat_pie.empty:
+                fig_p = px.pie(cat_pie, names="Category", values="Ach_C", hole=0.56, color="Category", color_discrete_map=cat_accents)
+                fig_p.update_traces(textinfo="percent+label", customdata=[fmt_inr(v) for v in cat_pie["Ach_C"]], hovertemplate="<b>%{label}</b><br>%{customdata} (%{percent})<extra></extra>")
+                fig_p.update_layout(height=410, margin=dict(l=10, r=10, t=10, b=10), showlegend=False)
                 st.plotly_chart(fig_p, use_container_width=True)
 
     with st.container(border=True):
         st.markdown(f"**Performance Matrix — {sel_m_lbl} (Day 1 to Day {cutoff})**")
-        tbl = pd.DataFrame({"Entity": sdf["Unit"], "Monthly Target": sdf["M_Target"].map(fmt_inr), f"Expected (Day 1–{cutoff})": sdf["Exp_C"].map(fmt_inr), f"Achieved (Day 1–{cutoff})": sdf["Ach_C"].map(fmt_inr), "Variance": sdf["Var"].map(fmt_inr_s), "Pace %": sdf["Pace"], "Full Month": sdf["Ach_F"].map(fmt_inr), "Full %": sdf["Full_P"]})
+        tbl = pd.DataFrame({"Entity": sdf["Unit"], "Category": sdf["Category"], "Monthly Target": sdf["M_Target"].map(fmt_inr), f"Expected (Day 1–{cutoff})": sdf["Exp_C"].map(fmt_inr), f"Achieved (Day 1–{cutoff})": sdf["Ach_C"].map(fmt_inr), "Variance": sdf["Var"].map(fmt_inr_s), "Pace %": sdf["Pace"], "Full Month": sdf["Ach_F"].map(fmt_inr), "Full %": sdf["Full_P"]})
         st.dataframe(tbl, column_config={"Pace %": st.column_config.ProgressColumn("Pro-Rata Pace", format="%.1f%%", min_value=0, max_value=120), "Full %": st.column_config.ProgressColumn("Full Month %", format="%.1f%%", min_value=0, max_value=120)}, use_container_width=True, hide_index=True)
 
 with t2:
     cols = st.columns(3)
-    for i, r in sdf.iterrows():
+    for i, r in sdf.reset_index(drop=True).iterrows():
         uh, up, ub = status_meta(r["Pace"])
         vc = "#15803D" if r["Var"] >= 0 else "#B91C1C"
         with cols[i % 3]:
-            st.markdown(f'<div class="u-card"><div class="u-head"><div class="u-title">{r["Unit"]}</div><span class="pill {up}" style="margin:0;">{r["Pace"]:.1f}% • {ub}</span></div><div class="track" style="margin:4px 0 8px 0;"><div class="fill" style="width:{min(100,r["Pace"]):.1f}%;background:{uh};"></div></div><div class="u-grid"><div><div class="u-lbl">Monthly Target</div><div class="u-val">{fmt_inr(r["M_Target"])}</div></div><div><div class="u-lbl">Expected (Day 1–{cutoff})</div><div class="u-val">{fmt_inr(r["Exp_C"])}</div></div><div><div class="u-lbl">Achieved (Day 1–{cutoff})</div><div class="u-val" style="color:#1E3A8A;">{fmt_inr(r["Ach_C"])}</div></div><div><div class="u-lbl">Variance</div><div class="u-val" style="color:{vc};">{fmt_inr_s(r["Var"])}</div></div></div></div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="u-card"><div class="u-head"><div><div class="u-title">{r["Unit"]}</div><div style="font-size:0.74rem;color:#64748B;font-weight:600;">{r["Category"]}</div></div><span class="pill {up}" style="margin:0;">{r["Pace"]:.1f}% • {ub}</span></div><div class="track" style="margin:4px 0 8px 0;"><div class="fill" style="width:{min(100,r["Pace"]):.1f}%;background:{uh};"></div></div><div class="u-grid"><div><div class="u-lbl">Monthly Target</div><div class="u-val">{fmt_inr(r["M_Target"])}</div></div><div><div class="u-lbl">Expected (Day 1–{cutoff})</div><div class="u-val">{fmt_inr(r["Exp_C"])}</div></div><div><div class="u-lbl">Achieved (Day 1–{cutoff})</div><div class="u-val" style="color:#1E3A8A;">{fmt_inr(r["Ach_C"])}</div></div><div><div class="u-lbl">Variance</div><div class="u-val" style="color:{vc};">{fmt_inr_s(r["Var"])}</div></div></div></div>', unsafe_allow_html=True)
 
 with t3:
     fd = m_sales[m_sales["Unit Name"].isin(sdf["Unit"])].groupby("Day", as_index=False)["Sales_INR"].sum()
@@ -298,7 +366,7 @@ with t4:
     with st.container(border=True):
         uv = sdf[sdf["U_Target"].notna()]
         if not uv.empty:
-            st.dataframe(pd.DataFrame({"Entity": uv["Unit"], "Unit Target": uv["U_Target"].map(fmt_u), f"Expected (Day 1–{cutoff})": uv["Exp_U"].map(fmt_u), f"Achieved (Day 1–{cutoff})": uv["Ach_U"].map(fmt_u), "Volume Pace": uv["U_Pace"], "Full Month Units": uv["Full_U"].map(fmt_u)}), column_config={"Volume Pace": st.column_config.ProgressColumn("Volume Pace %", format="%.1f%%", min_value=0, max_value=120)}, use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame({"Entity": uv["Unit"], "Category": uv["Category"], "Unit Target": uv["U_Target"].map(fmt_u), f"Expected (Day 1–{cutoff})": uv["Exp_U"].map(fmt_u), f"Achieved (Day 1–{cutoff})": uv["Ach_U"].map(fmt_u), "Volume Pace": uv["U_Pace"], "Full Month Units": uv["Full_U"].map(fmt_u)}), column_config={"Volume Pace": st.column_config.ProgressColumn("Volume Pace %", format="%.1f%%", min_value=0, max_value=120)}, use_container_width=True, hide_index=True)
         else:
             st.info("No physical unit targets configured for this selection.")
 
@@ -310,9 +378,10 @@ with t5:
             sdf.to_excel(w, index=False, sheet_name="Summary")
             lv.drop(columns=["YearMonth", "Day"], errors="ignore").to_excel(w, index=False, sheet_name="Daily_Ledger")
         st.download_button("📥 Export Excel Report (.xlsx)", data=buf.getvalue(), file_name=f"Ruchi_Group_{sel_m_lbl}_Day{cutoff}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
-        st.dataframe(pd.DataFrame({"Date": lv["Date"].dt.strftime("%d %b %Y"), "Entity": lv["Unit Name"], "Sales Value (₹)": lv["Sales_INR"].map(fmt_inr_d), "Sales Units": lv["Sales_Units"].map(fmt_u_d)}), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame({"Date": lv["Date"].dt.strftime("%d %b %Y"), "Entity": lv["Unit Name"], "Category": lv["Category"], "Sales Value (₹)": lv["Sales_INR"].map(fmt_inr_d), "Sales Units": lv["Sales_Units"].map(fmt_u_d)}), use_container_width=True, hide_index=True)
 
-with st.expander("🔍 Google Sheet Connection Diagnostics"):
+# --- Collapsible Log: Last Date of Data Available per Entity ---
+with st.expander("📋 Entity Data Freshness & Sheet Sync Log (Last Available Date per Entity)", expanded=False):
     d_fmt = diag_df.copy()
-    d_fmt["Total Sales"] = d_fmt["Total Sales"].map(fmt_inr_d)
+    d_fmt["Total Sheet Sales"] = d_fmt["Total Sheet Sales"].map(fmt_inr_d)
     st.dataframe(d_fmt, use_container_width=True, hide_index=True)
