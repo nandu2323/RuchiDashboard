@@ -8,24 +8,44 @@ import plotly.graph_objects as go
 import streamlit as st
 from streamlit_gsheets import GSheetsConnection
 
+# -----------------------------------------------------------------------------
+# 1. Page Configuration & Styling
+# -----------------------------------------------------------------------------
 st.set_page_config(
     page_title="Ruchi Group — Sales & Target Performance Dashboard",
     page_icon="📊",
     layout="wide",
+    initial_sidebar_state="collapsed",
 )
 
 st.markdown(
     """
     <style>
-        .main-header { font-size: 1.9rem; font-weight: 700; color: #1B365D; margin-bottom: 0.2rem; }
-        .sub-header { font-size: 0.95rem; color: #5A6872; margin-bottom: 1.2rem; }
-        div[data-testid="stMetric"] { background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 10px; padding: 12px 16px; }
+        .main-header {
+            font-size: 1.95rem;
+            font-weight: 700;
+            color: #1B365D;
+            margin-bottom: 0.15rem;
+        }
+        .sub-header {
+            font-size: 0.95rem;
+            color: #5A6872;
+            margin-bottom: 1.2rem;
+        }
+        div[data-testid="stMetric"] {
+            background-color: #F8FAFC;
+            border: 1px solid #E2E8F0;
+            border-radius: 10px;
+            padding: 14px 16px;
+        }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-# 1. Password Gate
+# -----------------------------------------------------------------------------
+# 2. Password Protection (Uses st.secrets["app_password"])
+# -----------------------------------------------------------------------------
 if "authenticated" not in st.session_state:
   st.session_state.authenticated = False
 
@@ -35,16 +55,19 @@ if not st.session_state.authenticated:
       " Dashboard</div>",
       unsafe_allow_html=True,
   )
+  st.info("Please enter the dashboard access password to view live data.")
   pwd = st.text_input("Access Password", type="password")
   if st.button("Unlock Dashboard", type="primary"):
     if pwd == st.secrets.get("app_password", ""):
       st.session_state.authenticated = True
       st.rerun()
     else:
-      st.error("Incorrect password.")
+      st.error("Incorrect password. Please try again.")
   st.stop()
 
-# 2. Load & Clean Google Sheet Data
+# -----------------------------------------------------------------------------
+# 3. Live Google Sheets Multi-Tab Loader
+# -----------------------------------------------------------------------------
 st.markdown(
     '<div class="main-header">Ruchi Group — Sales & Target Performance'
     " Dashboard</div>",
@@ -53,188 +76,456 @@ st.markdown(
 
 conn = st.connection("gsheets", type=GSheetsConnection)
 
-with st.spinner("Syncing live data from Google Sheets..."):
-  raw_df = conn.read(worksheet="MasterData", ttl="5m")
 
-if raw_df is None or raw_df.dropna(how="all").empty:
-  st.warning("The 'MasterData' tab in your Google Sheet is currently empty.")
+def parse_dates_clean(series: pd.Series) -> pd.Series:
+  s = series.astype(str).str.strip()
+  iso = pd.to_datetime(s, format="%Y-%m-%d", errors="coerce")
+  dayfirst = pd.to_datetime(s, dayfirst=True, errors="coerce")
+  return iso.fillna(dayfirst)
+
+
+def clean_numeric(series: pd.Series) -> pd.Series:
+  cleaned = (
+      series.astype(str)
+      .str.replace(",", "", regex=False)
+      .str.replace("₹", "", regex=False)
+      .str.strip()
+  )
+  return pd.to_numeric(cleaned, errors="coerce")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_all_sheets():
+  # 1. Read Target Master tab
+  tm_raw = conn.read(worksheet="Target Master", ttl=300)
+  tm = tm_raw.dropna(how="all").copy()
+  tm.columns = [str(c).strip() for c in tm.columns]
+
+  tm["Date"] = parse_dates_clean(tm["Date"])
+  tm = tm.dropna(subset=["Date"])
+  tm["YearMonth"] = tm["Date"].dt.strftime("%Y-%m")
+  tm["MonthLabel"] = tm["Date"].dt.strftime("%B %Y")
+  tm["Unit Name"] = tm["Unit Name"].astype(str).str.strip()
+  tm["Sales Target"] = clean_numeric(tm["Sales Target"]).fillna(0.0)
+  tm["Unit Target"] = (
+      clean_numeric(tm["Unit Target"]) if "Unit Target" in tm.columns else np.nan
+  )
+
+  # 2. Read each Unit tab listed in Target Master
+  # Note: 'Chemicoat Chennai ' has a trailing space in the Google Sheet tab name
+  tab_aliases = {
+      "Chemicoat Chennai": ["Chemicoat Chennai ", "Chemicoat Chennai"],
+  }
+
+  unit_frames = []
+  missing_tabs = []
+
+  for unit in tm["Unit Name"].unique():
+    candidates = tab_aliases.get(unit, [unit, f"{unit} "])
+    df_u = None
+    for tab_name in candidates:
+      try:
+        df_u = conn.read(worksheet=tab_name, ttl=300)
+        if df_u is not None and not df_u.dropna(how="all").empty:
+          break
+      except Exception:
+        continue
+
+    if df_u is None or df_u.dropna(how="all").empty:
+      missing_tabs.append(unit)
+      continue
+
+    df_u = df_u.dropna(how="all").copy()
+    df_u.columns = [str(c).strip() for c in df_u.columns]
+
+    if "Date" not in df_u.columns:
+      missing_tabs.append(f"{unit} (no Date col)")
+      continue
+
+    # Drops sub-header rows like 'BOPP (Sq.Mtrs)' where Date is NaT
+    df_u["Date"] = parse_dates_clean(df_u["Date"])
+    df_u = df_u.dropna(subset=["Date"]).copy()
+
+    # Handle 'Sales Value' (Ruchi Packaging, Ammaa Traders) vs 'Sales' (all others)
+    sales_col = None
+    for candidate_col in ["Sales Value", "Sales", "Sale Value"]:
+      if candidate_col in df_u.columns:
+        sales_col = candidate_col
+        break
+
+    if sales_col is None:
+      missing_tabs.append(f"{unit} (no Sales col)")
+      continue
+
+    df_u["Sales_INR"] = clean_numeric(df_u[sales_col]).fillna(0.0)
+    df_u["Sales_Units"] = (
+        clean_numeric(df_u["Sales Unit"]).fillna(0.0)
+        if "Sales Unit" in df_u.columns
+        else 0.0
+    )
+    df_u["Unit Name"] = unit
+    df_u["YearMonth"] = df_u["Date"].dt.strftime("%Y-%m")
+    df_u["Day"] = df_u["Date"].dt.day
+
+    unit_frames.append(
+        df_u[["Date", "YearMonth", "Day", "Unit Name", "Sales_INR", "Sales_Units"]]
+    )
+
+  sales_df = (
+      pd.concat(unit_frames, ignore_index=True)
+      if unit_frames
+      else pd.DataFrame(
+          columns=["Date", "YearMonth", "Day", "Unit Name", "Sales_INR", "Sales_Units"]
+      )
+  )
+  return tm, sales_df, missing_tabs
+
+
+with st.spinner("Syncing Target Master & all Unit tabs from Google Sheets..."):
+  tm_df, sales_df, missing_tabs = load_all_sheets()
+
+if tm_df.empty:
+  st.error("No valid target rows found in the 'Target Master' tab.")
   st.stop()
 
-df = raw_df.dropna(how="all").copy()
-df.columns = [str(c).strip() for c in df.columns]
+if missing_tabs:
+  st.warning(f"Note — Could not read tabs for: {', '.join(missing_tabs)}")
 
-col_map = {}
-for col in df.columns:
-  low = col.lower().replace("_", " ").strip()
-  if low in ["date", "bill date", "invoice date", "txn date", "dt", "month"]:
-    col_map[col] = "Date"
-  elif low in ["entity", "company", "branch", "division", "unit"]:
-    col_map[col] = "Entity"
-  elif low in ["rep", "sales rep", "representative", "salesperson", "executive"]:
-    col_map[col] = "REP"
-  elif low in ["outlet", "party", "customer", "client", "party name", "customer name"]:
-    col_map[col] = "Outlet"
-  elif low in ["sales", "actual", "actual sales", "amount", "net sales", "revenue", "total", "value"]:
-    col_map[col] = "Sales"
-  elif low in ["target", "monthly target", "sales target", "budget"]:
-    col_map[col] = "Target"
-  elif "qty" in low or "quantity" in low or "meters" in low:
-    col_map[col] = "Qty"
-
-df = df.rename(columns=col_map)
-
-if "Date" not in df.columns:
-  st.error(f"Could not find a Date column. Columns found: {list(df.columns)}")
-  st.dataframe(raw_df.head(5))
-  st.stop()
-
-s_date = df["Date"].astype(str).str.strip()
-df["Date"] = pd.to_datetime(s_date, format="%Y-%m-%d", errors="coerce").fillna(
-    pd.to_datetime(s_date, dayfirst=True, errors="coerce")
+# -----------------------------------------------------------------------------
+# 4. Top Filter Bar (Month Dropdown, Cut-Off Day Selector, Refresh)
+# -----------------------------------------------------------------------------
+month_options_df = (
+    tm_df[["YearMonth", "MonthLabel"]]
+    .drop_duplicates()
+    .sort_values("YearMonth", ascending=False)
 )
-df = df.dropna(subset=["Date"])
+month_map = dict(zip(month_options_df["MonthLabel"], month_options_df["YearMonth"]))
+month_labels = list(month_map.keys())
 
-if df.empty:
-  st.error("No valid dates found in the Date column. Preview of raw rows:")
-  st.dataframe(raw_df.head(5))
-  st.stop()
+f1, f2, f3, f4 = st.columns([2, 2, 2, 1.2])
 
-for col_name, fallback in [("Entity", "Ruchi Group"), ("REP", "Unassigned"), ("Outlet", "General")]:
-  df[col_name] = df[col_name].fillna(fallback).astype(str).str.strip() if col_name in df.columns else fallback
+with f1:
+  selected_month_label = st.selectbox("Select Month", month_labels, index=0)
+  selected_ym = month_map[selected_month_label]
 
-for num_col in ["Sales", "Target", "Qty"]:
-  if num_col in df.columns:
-    cleaned = df[num_col].astype(str).str.replace(",", "", regex=False).str.replace("₹", "", regex=False).str.strip()
-    df[num_col] = pd.to_numeric(cleaned, errors="coerce").fillna(0.0)
-  else:
-    df[num_col] = 0.0
+sel_year, sel_month_num = map(int, selected_ym.split("-"))
+days_in_month = calendar.monthrange(sel_year, sel_month_num)[1]
 
-df["YearMonth"] = df["Date"].dt.strftime("%Y-%m")
+# Default cut-off day: today's day if inside selected month, else latest date with non-zero sales (or days_in_month)
+now = datetime.now()
+month_sales_all = sales_df[sales_df["YearMonth"] == selected_ym].copy()
+non_zero_days = month_sales_all.loc[month_sales_all["Sales_INR"] > 0, "Day"]
 
-# 3. Sidebar Controls
-available_months = sorted(df["YearMonth"].unique().tolist(), reverse=True)
-with st.sidebar:
-  st.subheader("Data Sync & Filters")
-  if st.button("🔄 Sync Latest Sheet Now", use_container_width=True, type="primary"):
+if (sel_year, sel_month_num) == (now.year, now.month):
+  default_cutoff = min(now.day, days_in_month)
+elif not non_zero_days.empty:
+  default_cutoff = int(non_zero_days.max())
+else:
+  default_cutoff = days_in_month
+
+with f2:
+  cutoff_day = st.slider(
+      "Pro-Rata Cut-Off Day (Day 1 to Selected Day)",
+      min_value=1,
+      max_value=days_in_month,
+      value=default_cutoff,
+  )
+
+with f3:
+  unit_filter_list = ["All Units"] + tm_df[tm_df["YearMonth"] == selected_ym][
+      "Unit Name"
+  ].tolist()
+  selected_unit = st.selectbox("Filter Unit", unit_filter_list, index=0)
+
+with f4:
+  st.write("")
+  st.write("")
+  if st.button("🔄 Sync Live Sheet", use_container_width=True, type="primary"):
     st.cache_data.clear()
     st.rerun()
-  st.caption(f"Last synced: {datetime.now().strftime('%d %b %Y, %I:%M %p')}")
-  st.divider()
-  selected_month = st.selectbox("Review Month", available_months, index=0)
-  selected_entity = st.selectbox("Entity / Unit", ["All Entities"] + sorted(df["Entity"].unique().tolist()))
-  selected_rep = st.selectbox("Sales REP", ["All REPs"] + sorted(df["REP"].unique().tolist()))
 
-hist_df = df.copy()
-if selected_entity != "All Entities":
-  hist_df = hist_df[hist_df["Entity"] == selected_entity]
-if selected_rep != "All REPs":
-  hist_df = hist_df[hist_df["REP"] == selected_rep]
+# -----------------------------------------------------------------------------
+# 5. Compute Unit-Wise & Group-Wise Pro-Rata Targets and Achievements
+# -----------------------------------------------------------------------------
+month_targets = tm_df[tm_df["YearMonth"] == selected_ym].copy()
+if selected_unit != "All Units":
+  month_targets = month_targets[month_targets["Unit Name"] == selected_unit]
 
-month_df = hist_df[hist_df["YearMonth"] == selected_month].copy()
+summary_rows = []
+for _, trow in month_targets.iterrows():
+  u_name = trow["Unit Name"]
+  m_target = float(trow["Sales Target"])
+  u_target = float(trow["Unit Target"]) if pd.notna(trow["Unit Target"]) else np.nan
 
-# 4. Pro-Rata & KPI Math
-sel_year, sel_month_num = map(int, str(selected_month).split("-"))
-days_in_month = calendar.monthrange(sel_year, sel_month_num)[1]
-now = datetime.now()
-elapsed_days = (
-    days_in_month
-    if (sel_year, sel_month_num) < (now.year, now.month)
-    else max(1, min(int(month_df["Date"].dt.day.max()) if not month_df.empty else now.day, days_in_month))
+  u_sales_df = month_sales_all[month_sales_all["Unit Name"] == u_name]
+  u_cutoff_df = u_sales_df[u_sales_df["Day"] <= cutoff_day]
+
+  achieved_cutoff = float(u_cutoff_df["Sales_INR"].sum())
+  achieved_full = float(u_sales_df["Sales_INR"].sum())
+
+  expected_cutoff = (m_target / days_in_month) * cutoff_day
+  pace_pct = (achieved_cutoff / expected_cutoff * 100) if expected_cutoff > 0 else 0.0
+  full_pct = (achieved_full / m_target * 100) if m_target > 0 else 0.0
+  variance_cutoff = achieved_cutoff - expected_cutoff
+
+  units_cutoff = float(u_cutoff_df["Sales_Units"].sum()) if pd.notna(u_target) else np.nan
+  units_full = float(u_sales_df["Sales_Units"].sum()) if pd.notna(u_target) else np.nan
+  expected_units_cutoff = (
+      (u_target / days_in_month) * cutoff_day if pd.notna(u_target) else np.nan
+  )
+  unit_pace_pct = (
+      (units_cutoff / expected_units_cutoff * 100)
+      if (pd.notna(expected_units_cutoff) and expected_units_cutoff > 0)
+      else np.nan
+  )
+
+  summary_rows.append({
+      "Unit Name": u_name,
+      "Monthly Sales Target (₹)": m_target,
+      f"Expected Target (Day 1–{cutoff_day}) (₹)": expected_cutoff,
+      f"Achieved Sales (Day 1–{cutoff_day}) (₹)": achieved_cutoff,
+      "Variance vs Expected (₹)": variance_cutoff,
+      f"Completion % (Till Day {cutoff_day})": pace_pct,
+      "Total Month Achieved (₹)": achieved_full,
+      "Full Month Achievement %": full_pct,
+      "Monthly Unit Target": u_target,
+      f"Expected Units (Day 1–{cutoff_day})": expected_units_cutoff,
+      f"Achieved Units (Day 1–{cutoff_day})": units_cutoff,
+      "Unit Pace %": unit_pace_pct,
+      "Total Month Units Achieved": units_full,
+  })
+
+summary_df = pd.DataFrame(summary_rows)
+
+# Group Totals
+grp_monthly_target = summary_df["Monthly Sales Target (₹)"].sum()
+grp_expected_cutoff = summary_df[f"Expected Target (Day 1–{cutoff_day}) (₹)"].sum()
+grp_achieved_cutoff = summary_df[f"Achieved Sales (Day 1–{cutoff_day}) (₹)"].sum()
+grp_variance_cutoff = grp_achieved_cutoff - grp_expected_cutoff
+grp_pace_pct = (
+    (grp_achieved_cutoff / grp_expected_cutoff * 100)
+    if grp_expected_cutoff > 0
+    else 0.0
 )
-pro_rata_ratio = elapsed_days / days_in_month
-actual_sales = month_df["Sales"].sum()
+grp_achieved_full = summary_df["Total Month Achieved (₹)"].sum()
+grp_full_pct = (
+    (grp_achieved_full / grp_monthly_target * 100) if grp_monthly_target > 0 else 0.0
+)
 
-if month_df["Target"].sum() > 0:
-  uniq_t = month_df.groupby(["Entity", "REP"])["Target"].max().sum()
-  tot_t = month_df["Target"].sum()
-  monthly_target = uniq_t if tot_t > uniq_t * 1.5 else tot_t
-else:
-  monthly_target = 0.0
-
-pro_rata_target = monthly_target * pro_rata_ratio
-overall_ach = (actual_sales / monthly_target * 100) if monthly_target > 0 else 0.0
-pace_ach = (actual_sales / pro_rata_target * 100) if pro_rata_target > 0 else 0.0
-daily_rr = actual_sales / elapsed_days if elapsed_days > 0 else 0.0
-rem_days = max(0, days_in_month - elapsed_days)
-req_rr = max(0.0, monthly_target - actual_sales) / rem_days if rem_days > 0 else 0.0
-
+# -----------------------------------------------------------------------------
+# 6. Top Group Summary KPIs
+# -----------------------------------------------------------------------------
 st.markdown(
-    f'<div class="sub-header">Period: <b>{selected_month}</b> | Entity: <b>{selected_entity}</b> | '
-    f'REP: <b>{selected_rep}</b> | Day <b>{elapsed_days}/{days_in_month}</b> ({pro_rata_ratio*100:.1f}% elapsed)</div>',
+    f'<div class="sub-header">Showing <b>{selected_month_label}</b> | '
+    f"Pro-Rata Window: <b>Day 1 to Day {cutoff_day}</b> of <b>{days_in_month} days</b> "
+    f"({cutoff_day / days_in_month * 100:.1f}% of month elapsed)</div>",
     unsafe_allow_html=True,
 )
 
 k1, k2, k3, k4, k5 = st.columns(5)
-k1.metric("Actual Sales (MTD)", f"₹{actual_sales:,.0f}")
-k2.metric("Monthly Target", f"₹{monthly_target:,.0f}", f"{overall_ach:.1f}% Achieved")
-k3.metric("Pro-Rata Target", f"₹{pro_rata_target:,.0f}", f"{pace_ach - 100:+.1f}% vs Pace")
-k4.metric("Daily Run Rate", f"₹{daily_rr:,.0f}/day")
-k5.metric("Required Run Rate", f"₹{req_rr:,.0f}/day" if rem_days > 0 else "Closed", f"{rem_days} days left", delta_color="off")
+k1.metric("Group Monthly Target", f"₹{grp_monthly_target:,.0f}")
+k2.metric(
+    f"Expected Target (Day 1–{cutoff_day})",
+    f"₹{grp_expected_cutoff:,.0f}",
+    f"₹{grp_monthly_target / days_in_month:,.0f} / day",
+    delta_color="off",
+)
+k3.metric(
+    f"Achieved Sales (Day 1–{cutoff_day})",
+    f"₹{grp_achieved_cutoff:,.0f}",
+    f"₹{grp_variance_cutoff:+,.0f} vs Expected",
+)
+k4.metric(
+    f"Pro-Rata Completion (Till Day {cutoff_day})",
+    f"{grp_pace_pct:.1f}%",
+    f"{grp_pace_pct - 100:+.1f}% vs Pace",
+)
+k5.metric(
+    "Total Month Achieved (All Recorded Days)",
+    f"₹{grp_achieved_full:,.0f}",
+    f"{grp_full_pct:.1f}% of Monthly Target",
+)
 
 st.divider()
 
-# 5. Tabs
-t1, t2, t3, t4, t5 = st.tabs([
-    "📈 Daily Pace",
-    "🏢 Entity Breakdown",
-    "👤 REP Performance",
-    "📊 18-Month & Outlet Median",
-    "📋 Ledger & Excel Export",
+# -----------------------------------------------------------------------------
+# 7. Dashboard Tabs
+# -----------------------------------------------------------------------------
+tab_summary, tab_units, tab_daily, tab_export = st.tabs([
+    "📊 Group & Unit Summary",
+    "🏭 Unit Target & Volume Tracking",
+    "📈 Daily Cumulative Pace",
+    "📋 Daily Sales Ledger & Export",
 ])
 
-with t1:
-  c1, c2 = st.columns([3, 2])
-  with c1:
-    daily_s = month_df.groupby("Date", as_index=False)["Sales"].sum().sort_values("Date")
-    pace_df = pd.DataFrame({"Date": pd.date_range(f"{selected_month}-01", periods=days_in_month, freq="D")})
-    pace_df = pace_df.merge(daily_s, on="Date", how="left").fillna({"Sales": 0.0})
-    pace_df["CumActual"] = pace_df["Sales"].cumsum()
-    pace_df.loc[pace_df["Date"].dt.day > elapsed_days, "CumActual"] = np.nan
-    pace_df["TargetPace"] = np.linspace(monthly_target / days_in_month, monthly_target, days_in_month)
+# --- TAB 1: Group & Unit Summary ---
+with tab_summary:
+  st.subheader(
+      f"Unit-Wise Target vs. Achievement — {selected_month_label} (Day 1 to Day {cutoff_day})"
+  )
 
-    fig1 = go.Figure()
-    fig1.add_trace(go.Scatter(x=pace_df["Date"], y=pace_df["CumActual"], mode="lines+markers", name="Cumulative Sales"))
-    if monthly_target > 0:
-      fig1.add_trace(go.Scatter(x=pace_df["Date"], y=pace_df["TargetPace"], mode="lines", name="Target Pace", line=dict(dash="dash")))
-    fig1.update_layout(title="Cumulative Sales vs. Target Pace", height=360, hovermode="x unified")
-    st.plotly_chart(fig1, use_container_width=True)
-  with c2:
-    fig2 = px.bar(daily_s, x="Date", y="Sales", title="Daily Sales")
-    fig2.update_layout(height=360)
-    st.plotly_chart(fig2, use_container_width=True)
+  # Grouped Bar Chart: Expected vs Achieved up to Cutoff Day
+  fig_comp = go.Figure()
+  fig_comp.add_trace(
+      go.Bar(
+          x=summary_df["Unit Name"],
+          y=summary_df[f"Expected Target (Day 1–{cutoff_day}) (₹)"],
+          name=f"Expected Target (Day 1–{cutoff_day})",
+          marker_color="#94A3B8",
+      )
+  )
+  fig_comp.add_trace(
+      go.Bar(
+          x=summary_df["Unit Name"],
+          y=summary_df[f"Achieved Sales (Day 1–{cutoff_day}) (₹)"],
+          name=f"Achieved Sales (Day 1–{cutoff_day})",
+          marker_color="#1B365D",
+      )
+  )
+  fig_comp.update_layout(
+      barmode="group",
+      height=380,
+      yaxis_title="Amount (₹)",
+      margin=dict(l=10, r=10, t=20, b=10),
+      hovermode="x unified",
+  )
+  st.plotly_chart(fig_comp, use_container_width=True)
 
-with t2:
-  ent_grp = month_df.groupby("Entity", as_index=False).agg(Actual_Sales=("Sales", "sum"), Monthly_Target=("Target", "max"), Median_Sale=("Sales", "median"))
-  ent_grp["Pro_Rata_Target"] = ent_grp["Monthly_Target"] * pro_rata_ratio
-  ent_grp["Achievement_%"] = np.where(ent_grp["Monthly_Target"] > 0, ent_grp["Actual_Sales"] / ent_grp["Monthly_Target"] * 100, 0.0)
-  st.dataframe(ent_grp.style.format({"Actual_Sales": "₹{:,.0f}", "Monthly_Target": "₹{:,.0f}", "Pro_Rata_Target": "₹{:,.0f}", "Median_Sale": "₹{:,.0f}", "Achievement_%": "{:.1f}%"}), use_container_width=True, hide_index=True)
+  # Unit Performance Table
+  display_sales_cols = [
+      "Unit Name",
+      "Monthly Sales Target (₹)",
+      f"Expected Target (Day 1–{cutoff_day}) (₹)",
+      f"Achieved Sales (Day 1–{cutoff_day}) (₹)",
+      "Variance vs Expected (₹)",
+      f"Completion % (Till Day {cutoff_day})",
+      "Total Month Achieved (₹)",
+      "Full Month Achievement %",
+  ]
+  st.dataframe(
+      summary_df[display_sales_cols].style.format({
+          "Monthly Sales Target (₹)": "₹{:,.0f}",
+          f"Expected Target (Day 1–{cutoff_day}) (₹)": "₹{:,.0f}",
+          f"Achieved Sales (Day 1–{cutoff_day}) (₹)": "₹{:,.0f}",
+          "Variance vs Expected (₹)": "₹{:+,.0f}",
+          f"Completion % (Till Day {cutoff_day})": "{:.1f}%",
+          "Total Month Achieved (₹)": "₹{:,.0f}",
+          "Full Month Achievement %": "{:.1f}%",
+      }),
+      use_container_width=True,
+      hide_index=True,
+  )
 
-with t3:
-  rep_grp = month_df.groupby(["REP", "Entity"], as_index=False).agg(Actual_Sales=("Sales", "sum"), Monthly_Target=("Target", "max"), Bills=("Sales", "count"), Median_Ticket=("Sales", "median")).sort_values("Actual_Sales", ascending=False)
-  rep_grp["Pro_Rata_Target"] = rep_grp["Monthly_Target"] * pro_rata_ratio
-  rep_grp["Pace_%"] = np.where(rep_grp["Pro_Rata_Target"] > 0, rep_grp["Actual_Sales"] / rep_grp["Pro_Rata_Target"] * 100, 0.0)
-  st.plotly_chart(px.bar(rep_grp, x="REP", y=["Actual_Sales", "Pro_Rata_Target"], barmode="group", title="REP Actual vs. Pro-Rata Target"), use_container_width=True)
-  st.dataframe(rep_grp.style.format({"Actual_Sales": "₹{:,.0f}", "Monthly_Target": "₹{:,.0f}", "Pro_Rata_Target": "₹{:,.0f}", "Median_Ticket": "₹{:,.0f}", "Pace_%": "{:.1f}%"}), use_container_width=True, hide_index=True)
+# --- TAB 2: Unit Volume Target Tracking ---
+with tab_units:
+  st.subheader("Units with Volume (Unit) Targets")
+  unit_vol_df = summary_df[summary_df["Monthly Unit Target"].notna()].copy()
 
-with t4:
-  tot_m = sel_year * 12 + (sel_month_num - 1) - 17
-  cy, cm = divmod(tot_m, 12)
-  trend_df = hist_df[hist_df["YearMonth"] >= f"{cy:04d}-{cm + 1:02d}"].copy()
-  m_hist = trend_df.groupby("YearMonth", as_index=False)["Sales"].sum().sort_values("YearMonth")
-  st.plotly_chart(px.bar(m_hist, x="YearMonth", y="Sales", title="18-Month Sales History"), use_container_width=True)
+  if not unit_vol_df.empty:
+    vol_cols = [
+        "Unit Name",
+        "Monthly Unit Target",
+        f"Expected Units (Day 1–{cutoff_day})",
+        f"Achieved Units (Day 1–{cutoff_day})",
+        "Unit Pace %",
+        "Total Month Units Achieved",
+    ]
+    st.dataframe(
+        unit_vol_df[vol_cols].style.format({
+            "Monthly Unit Target": "{:,.0f}",
+            f"Expected Units (Day 1–{cutoff_day})": "{:,.0f}",
+            f"Achieved Units (Day 1–{cutoff_day})": "{:,.0f}",
+            "Unit Pace %": "{:.1f}%",
+            "Total Month Units Achieved": "{:,.0f}",
+        }),
+        use_container_width=True,
+        hide_index=True,
+    )
+  else:
+    st.info("No volume unit targets are configured for the selected filter.")
 
-  out_m = trend_df.groupby(["Outlet", "YearMonth"], as_index=False)["Sales"].sum()
-  out_stats = out_m.groupby("Outlet", as_index=False).agg(Months_Active=("YearMonth", "nunique"), Historical_Median=("Sales", "median"), Total_18M=("Sales", "sum"))
-  curr_out = month_df.groupby("Outlet", as_index=False)["Sales"].sum().rename(columns={"Sales": "Selected_Month"})
-  out_sum = out_stats.merge(curr_out, on="Outlet", how="left").fillna({"Selected_Month": 0.0})
-  out_sum["Trend"] = np.where(out_sum["Selected_Month"] >= out_sum["Historical_Median"], "🟢 Above Median", "🔴 Below Median")
-  st.dataframe(out_sum.sort_values("Selected_Month", ascending=False).style.format({"Selected_Month": "₹{:,.0f}", "Historical_Median": "₹{:,.0f}", "Total_18M": "₹{:,.0f}"}), use_container_width=True, hide_index=True)
+# --- TAB 3: Daily Cumulative Pace ---
+with tab_daily:
+  st.subheader(
+      f"Daily Cumulative Sales vs. Pro-Rata Target Line ({selected_unit})"
+  )
+  filtered_daily = month_sales_all[
+      month_sales_all["Unit Name"].isin(summary_df["Unit Name"])
+  ]
+  daily_agg = (
+      filtered_daily.groupby("Day", as_index=False)["Sales_INR"]
+      .sum()
+      .sort_values("Day")
+  )
+  all_days_df = pd.DataFrame({"Day": range(1, days_in_month + 1)})
+  pace_chart_df = all_days_df.merge(daily_agg, on="Day", how="left").fillna(
+      {"Sales_INR": 0.0}
+  )
+  pace_chart_df["Cumulative Achieved"] = pace_chart_df["Sales_INR"].cumsum()
+  pace_chart_df["Expected Cumulative Target"] = (
+      grp_monthly_target / days_in_month
+  ) * pace_chart_df["Day"]
 
-with t5:
+  fig_line = go.Figure()
+  fig_line.add_trace(
+      go.Scatter(
+          x=pace_chart_df["Day"],
+          y=pace_chart_df["Cumulative Achieved"],
+          mode="lines+markers",
+          name="Cumulative Achieved Sales",
+          line=dict(color="#1B365D", width=3),
+      )
+  )
+  fig_line.add_trace(
+      go.Scatter(
+          x=pace_chart_df["Day"],
+          y=pace_chart_df["Expected Cumulative Target"],
+          mode="lines",
+          name="Linear Target Pace",
+          line=dict(color="#E67E22", width=2, dash="dash"),
+      )
+  )
+  fig_line.add_vline(
+      x=cutoff_day,
+      line_dash="dot",
+      line_color="#16A34A",
+      annotation_text=f"Cut-Off Day {cutoff_day}",
+  )
+  fig_line.update_layout(
+      height=390,
+      xaxis_title="Day of Month",
+      yaxis_title="Cumulative Sales (₹)",
+      hovermode="x unified",
+  )
+  st.plotly_chart(fig_line, use_container_width=True)
+
+# --- TAB 4: Daily Sales Ledger & Excel Export ---
+with tab_export:
+  st.subheader(f"Daily Sales Entries — {selected_month_label}")
+  ledger_view = month_sales_all[
+      month_sales_all["Unit Name"].isin(summary_df["Unit Name"])
+  ].copy()
+  ledger_view = ledger_view.sort_values(["Date", "Unit Name"], ascending=[False, True])
+
   buf = BytesIO()
   with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-    month_df.drop(columns=["YearMonth"], errors="ignore").to_excel(writer, index=False, sheet_name="Ledger")
-    ent_grp.to_excel(writer, index=False, sheet_name="Entities")
-    rep_grp.to_excel(writer, index=False, sheet_name="REPs")
-  st.download_button("📥 Download Excel Report (.xlsx)", data=buf.getvalue(), file_name=f"Ruchi_Sales_{selected_month}.xlsx", type="primary")
-  st.dataframe(month_df[["Date", "Entity", "REP", "Outlet", "Sales", "Target", "Qty"]].sort_values("Date", ascending=False), use_container_width=True, hide_index=True)
+    summary_df.to_excel(writer, index=False, sheet_name="Unit_Target_Summary")
+    ledger_view.drop(columns=["YearMonth", "Day"], errors="ignore").to_excel(
+        writer, index=False, sheet_name="Daily_Sales_Ledger"
+    )
+
+  st.download_button(
+      label="📥 Download Summary & Daily Ledger (.xlsx)",
+      data=buf.getvalue(),
+      file_name=f"Ruchi_Group_Performance_{selected_ym}_Day{cutoff_day}.xlsx",
+      mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      type="primary",
+  )
+
+  st.dataframe(
+      ledger_view[["Date", "Unit Name", "Sales_INR", "Sales_Units"]].style.format(
+          {"Sales_INR": "₹{:,.2f}", "Sales_Units": "{:,.2f}"}
+      ),
+      use_container_width=True,
+      hide_index=True,
+  )
