@@ -66,7 +66,7 @@ if not st.session_state.authenticated:
   st.stop()
 
 # -----------------------------------------------------------------------------
-# 3. Live Google Sheets Multi-Tab Loader (Locale-Safe Date & Column Parser)
+# 3. Live Google Sheets Multi-Tab Loader
 # -----------------------------------------------------------------------------
 st.markdown(
     '<div class="main-header">Ruchi Group — Sales & Target Performance'
@@ -77,46 +77,73 @@ st.markdown(
 conn = st.connection("gsheets", type=GSheetsConnection)
 
 
-def parse_sheet_date_column(series: pd.Series) -> pd.Series:
-  """Detects whether a Google Sheet exports MM/DD/YYYY (US locale) or DD/MM/YYYY
+def parse_sheet_date_column(
+    series: pd.Series, fallback_year: int | None = None
+) -> pd.Series:
+  """Parses Google Sheet dates cleanly, fixing 'mmm-d' strings (e.g. 'Nov-26')
 
-  across the entire column so days 1-12 never flip month & day.
+  that Python 3.14 defaults to Year 0001, as well as 'mm-dd-yy' and ISO dates.
   """
+  if fallback_year is None:
+    fallback_year = datetime.now().year
+
   if pd.api.types.is_datetime64_any_dtype(series):
-    return pd.to_datetime(series, errors="coerce")
+    dt = pd.to_datetime(series, errors="coerce")
+    return dt.apply(
+        lambda d: d.replace(year=fallback_year)
+        if (pd.notna(d) and d.year < 2000)
+        else d
+    )
 
   s = series.astype(str).str.strip()
   s = s.replace({"": np.nan, "None": np.nan, "nan": np.nan, "NaT": np.nan})
 
-  # Handle numeric Excel/Google serial dates if present
+  # Numeric Excel/Google serial dates
   num_vals = pd.to_numeric(s, errors="coerce")
   if num_vals.notna().sum() > len(s.dropna()) * 0.5:
     return pd.to_datetime(
         num_vals, unit="D", origin="1899-12-30", errors="coerce"
     )
 
-  # Try strict ISO (YYYY-MM-DD) first
+  # Handle 'mmm-d' or 'mmm-dd' without a 4-digit year (like 'Nov-26' from Target Master)
+  # If a value looks like 'Nov-26' (3-letter month + 1-2 digits), attach fallback_year
+  has_short_month = s.dropna().str.match(r"^[A-Za-z]{3,9}-\d{1,2}$").mean() > 0.5
+  if has_short_month:
+    s_with_year = s.apply(
+        lambda x: f"{x}-{fallback_year}" if pd.notna(x) else x
+    )
+    parsed_short = pd.to_datetime(
+        s_with_year, format="%b-%d-%Y", errors="coerce"
+    ).fillna(pd.to_datetime(s_with_year, errors="coerce"))
+    return parsed_short
+
+  # Try ISO (YYYY-MM-DD)
   iso = pd.to_datetime(s, format="%Y-%m-%d", errors="coerce")
   if iso.notna().sum() >= len(s.dropna()) * 0.8:
     return iso
 
-  # Compare US (month-first) vs UK/India (day-first) across the whole series
+  # Compare US (mm-dd-yy / mm/dd/yyyy) vs UK/India (dd-mm-yy / dd/mm/yyyy)
   d_us = pd.to_datetime(s, dayfirst=False, errors="coerce")
   d_uk = pd.to_datetime(s, dayfirst=True, errors="coerce")
 
-  # Pick whichever parses more valid dates; if tied, pick the one with fewer distinct YearMonths
-  # (e.g. a single monthly sheet should have 1-2 months, not 12 scattered months!)
   us_valid = d_us.notna().sum()
   uk_valid = d_uk.notna().sum()
 
   if us_valid > uk_valid:
-    return d_us
-  if uk_valid > us_valid:
-    return d_uk
+    chosen = d_us
+  elif uk_valid > us_valid:
+    chosen = d_uk
+  else:
+    us_months = d_us.dropna().dt.to_period("M").nunique()
+    uk_months = d_uk.dropna().dt.to_period("M").nunique()
+    chosen = d_us if us_months <= uk_months else d_uk
 
-  us_months = d_us.dropna().dt.to_period("M").nunique()
-  uk_months = d_uk.dropna().dt.to_period("M").nunique()
-  return d_us if us_months <= uk_months else d_uk
+  # Guard against Year 0001 on any remaining partial date strings
+  return chosen.apply(
+      lambda d: d.replace(year=fallback_year)
+      if (pd.notna(d) and d.year < 2000)
+      else d
+  )
 
 
 def clean_numeric(series: pd.Series) -> pd.Series:
@@ -136,18 +163,9 @@ def load_all_sheets():
   tm_raw = conn.read(worksheet="Target Master", ttl=60)
   tm = tm_raw.dropna(how="all").copy()
   tm.columns = [str(c).strip() for c in tm.columns]
-
-  tm["Date"] = parse_sheet_date_column(tm["Date"])
-  tm = tm.dropna(subset=["Date"])
-  tm["YearMonth"] = tm["Date"].dt.strftime("%Y-%m")
-  tm["MonthLabel"] = tm["Date"].dt.strftime("%B %Y")
   tm["Unit Name"] = tm["Unit Name"].astype(str).str.strip()
-  tm["Sales Target"] = clean_numeric(tm["Sales Target"]).fillna(0.0)
-  tm["Unit Target"] = (
-      clean_numeric(tm["Unit Target"]) if "Unit Target" in tm.columns else np.nan
-  )
 
-  # Known tab name variants (including trailing spaces in Google Sheet tabs)
+  # Read all unit tabs first so we know the exact active year(s) in the workbook
   tab_aliases = {
       "Chemicoat Chennai": ["Chemicoat Chennai ", "Chemicoat Chennai"],
       "Ruchi Packaging": ["Ruchi Packaging", "Ruchi Packaging "],
@@ -192,10 +210,7 @@ def load_all_sheets():
     df_u = df_u.dropna(how="all").copy()
     df_u.columns = [str(c).strip() for c in df_u.columns]
 
-    # Locate Date column flexibly
-    date_col = next(
-        (c for c in df_u.columns if "date" in c.lower()), None
-    )
+    date_col = next((c for c in df_u.columns if "date" in c.lower()), None)
     if date_col is None:
       diagnostics.append({
           "Unit": unit,
@@ -210,7 +225,6 @@ def load_all_sheets():
     df_u["ParsedDate"] = parse_sheet_date_column(df_u[date_col])
     df_u = df_u.dropna(subset=["ParsedDate"]).copy()
 
-    # Locate Sales Value / Sales column flexibly (ignore 'Sales Unit')
     sales_col = None
     for exact_try in ["Sales Value", "Sale Value", "Sales", "Sale"]:
       match = next(
@@ -279,6 +293,22 @@ def load_all_sheets():
           columns=["Date", "YearMonth", "Day", "Unit Name", "Sales_INR", "Sales_Units"]
       )
   )
+
+  # Infer the dominant year from unit sales tabs so 'Nov-26' in Target Master aligns with '2026-11'
+  if not sales_df.empty:
+    inferred_year = int(sales_df["Date"].dt.year.mode().iloc[0])
+  else:
+    inferred_year = datetime.now().year
+
+  tm["Date"] = parse_sheet_date_column(tm["Date"], fallback_year=inferred_year)
+  tm = tm.dropna(subset=["Date"])
+  tm["YearMonth"] = tm["Date"].dt.strftime("%Y-%m")
+  tm["MonthName"] = tm["Date"].dt.strftime("%B")
+  tm["Sales Target"] = clean_numeric(tm["Sales Target"]).fillna(0.0)
+  tm["Unit Target"] = (
+      clean_numeric(tm["Unit Target"]) if "Unit Target" in tm.columns else np.nan
+  )
+
   return tm, sales_df, pd.DataFrame(diagnostics)
 
 
@@ -290,14 +320,25 @@ if tm_df.empty:
   st.stop()
 
 # -----------------------------------------------------------------------------
-# 4. Top Filter Bar (Month Dropdown, Cut-Off Day Selector, Refresh)
+# 4. Top Filter Bar (Month Name Dropdown, Cut-Off Day Selector, Refresh)
 # -----------------------------------------------------------------------------
 month_options_df = (
-    tm_df[["YearMonth", "MonthLabel"]]
+    tm_df[["YearMonth", "MonthName"]]
     .drop_duplicates()
     .sort_values("YearMonth", ascending=False)
 )
-month_map = dict(zip(month_options_df["MonthLabel"], month_options_df["YearMonth"]))
+
+# Display just the Month Name (e.g., "November"); append year only if same month exists across multiple years
+dup_names = month_options_df["MonthName"].duplicated(keep=False)
+month_options_df["DisplayLabel"] = np.where(
+    dup_names,
+    month_options_df["MonthName"] + " (" + month_options_df["YearMonth"].str[:4] + ")",
+    month_options_df["MonthName"],
+)
+
+month_map = dict(
+    zip(month_options_df["DisplayLabel"], month_options_df["YearMonth"])
+)
 month_labels = list(month_map.keys())
 
 f1, f2, f3, f4 = st.columns([2, 2.2, 2, 1.3])
@@ -412,7 +453,7 @@ grp_full_pct = (
 # 6. Top Group Summary KPIs
 # -----------------------------------------------------------------------------
 st.markdown(
-    f'<div class="sub-header">Showing <b>{selected_month_label}</b> | '
+    f'<div class="sub-header">Month: <b>{selected_month_label}</b> | '
     f"Pro-Rata Window: <b>Day 1 to Day {cutoff_day}</b> of <b>{days_in_month} days</b> "
     f"({cutoff_day / days_in_month * 100:.1f}% of month elapsed)</div>",
     unsafe_allow_html=True,
@@ -595,7 +636,9 @@ with tab_export:
   ledger_view = month_sales_all[
       month_sales_all["Unit Name"].isin(summary_df["Unit Name"])
   ].copy()
-  ledger_view = ledger_view.sort_values(["Date", "Unit Name"], ascending=[False, True])
+  ledger_view = ledger_view.sort_values(
+      ["Date", "Unit Name"], ascending=[False, True]
+  )
 
   buf = BytesIO()
   with pd.ExcelWriter(buf, engine="openpyxl") as writer:
@@ -607,7 +650,7 @@ with tab_export:
   st.download_button(
       label="📥 Download Summary & Daily Ledger (.xlsx)",
       data=buf.getvalue(),
-      file_name=f"Ruchi_Group_Performance_{selected_ym}_Day{cutoff_day}.xlsx",
+      file_name=f"Ruchi_Group_Performance_{selected_month_label}_Day{cutoff_day}.xlsx",
       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       type="primary",
   )
@@ -620,9 +663,6 @@ with tab_export:
       hide_index=True,
   )
 
-# -----------------------------------------------------------------------------
-# 8. Live Sheet Sync Diagnostics (Verify Tab Connections & Detected Months)
-# -----------------------------------------------------------------------------
 with st.expander("🔍 Live Google Sheet Tab Connection & Date Diagnostics"):
   st.dataframe(
       diag_df.style.format({"Total Sales": "₹{:,.2f}"}),
