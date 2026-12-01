@@ -66,7 +66,7 @@ if not st.session_state.authenticated:
   st.stop()
 
 # -----------------------------------------------------------------------------
-# 3. Live Google Sheets Multi-Tab Loader
+# 3. Live Google Sheets Multi-Tab Loader (Locale-Safe Date & Column Parser)
 # -----------------------------------------------------------------------------
 st.markdown(
     '<div class="main-header">Ruchi Group — Sales & Target Performance'
@@ -77,11 +77,46 @@ st.markdown(
 conn = st.connection("gsheets", type=GSheetsConnection)
 
 
-def parse_dates_clean(series: pd.Series) -> pd.Series:
+def parse_sheet_date_column(series: pd.Series) -> pd.Series:
+  """Detects whether a Google Sheet exports MM/DD/YYYY (US locale) or DD/MM/YYYY
+
+  across the entire column so days 1-12 never flip month & day.
+  """
+  if pd.api.types.is_datetime64_any_dtype(series):
+    return pd.to_datetime(series, errors="coerce")
+
   s = series.astype(str).str.strip()
+  s = s.replace({"": np.nan, "None": np.nan, "nan": np.nan, "NaT": np.nan})
+
+  # Handle numeric Excel/Google serial dates if present
+  num_vals = pd.to_numeric(s, errors="coerce")
+  if num_vals.notna().sum() > len(s.dropna()) * 0.5:
+    return pd.to_datetime(
+        num_vals, unit="D", origin="1899-12-30", errors="coerce"
+    )
+
+  # Try strict ISO (YYYY-MM-DD) first
   iso = pd.to_datetime(s, format="%Y-%m-%d", errors="coerce")
-  dayfirst = pd.to_datetime(s, dayfirst=True, errors="coerce")
-  return iso.fillna(dayfirst)
+  if iso.notna().sum() >= len(s.dropna()) * 0.8:
+    return iso
+
+  # Compare US (month-first) vs UK/India (day-first) across the whole series
+  d_us = pd.to_datetime(s, dayfirst=False, errors="coerce")
+  d_uk = pd.to_datetime(s, dayfirst=True, errors="coerce")
+
+  # Pick whichever parses more valid dates; if tied, pick the one with fewer distinct YearMonths
+  # (e.g. a single monthly sheet should have 1-2 months, not 12 scattered months!)
+  us_valid = d_us.notna().sum()
+  uk_valid = d_uk.notna().sum()
+
+  if us_valid > uk_valid:
+    return d_us
+  if uk_valid > us_valid:
+    return d_uk
+
+  us_months = d_us.dropna().dt.to_period("M").nunique()
+  uk_months = d_uk.dropna().dt.to_period("M").nunique()
+  return d_us if us_months <= uk_months else d_uk
 
 
 def clean_numeric(series: pd.Series) -> pd.Series:
@@ -89,19 +124,20 @@ def clean_numeric(series: pd.Series) -> pd.Series:
       series.astype(str)
       .str.replace(",", "", regex=False)
       .str.replace("₹", "", regex=False)
+      .str.replace("Rs.", "", regex=False)
+      .str.replace("Rs", "", regex=False)
       .str.strip()
   )
   return pd.to_numeric(cleaned, errors="coerce")
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def load_all_sheets():
-  # 1. Read Target Master tab
-  tm_raw = conn.read(worksheet="Target Master", ttl=300)
+  tm_raw = conn.read(worksheet="Target Master", ttl=60)
   tm = tm_raw.dropna(how="all").copy()
   tm.columns = [str(c).strip() for c in tm.columns]
 
-  tm["Date"] = parse_dates_clean(tm["Date"])
+  tm["Date"] = parse_sheet_date_column(tm["Date"])
   tm = tm.dropna(subset=["Date"])
   tm["YearMonth"] = tm["Date"].dt.strftime("%Y-%m")
   tm["MonthLabel"] = tm["Date"].dt.strftime("%B %Y")
@@ -111,61 +147,126 @@ def load_all_sheets():
       clean_numeric(tm["Unit Target"]) if "Unit Target" in tm.columns else np.nan
   )
 
-  # 2. Read each Unit tab listed in Target Master
-  # Note: 'Chemicoat Chennai ' has a trailing space in the Google Sheet tab name
+  # Known tab name variants (including trailing spaces in Google Sheet tabs)
   tab_aliases = {
       "Chemicoat Chennai": ["Chemicoat Chennai ", "Chemicoat Chennai"],
+      "Ruchi Packaging": ["Ruchi Packaging", "Ruchi Packaging "],
+      "Rana Packers": ["Rana Packers", "Rana Packers "],
+      "Chemicoat Sivakasi": ["Chemicoat Sivakasi", "Chemicoat Sivakasi "],
+      "Chemicoat Offset": ["Chemicoat Offset", "Chemicoat Offset "],
+      "Ammaa Traders": ["Ammaa Traders", "Ammaa Traders "],
+      "SG Wholesale": ["SG Wholesale", "SG Wholesale "],
+      "Vijaya Retail": ["Vijaya Retail", "Vijaya Retail "],
+      "SG Retail": ["SG Retail", "SG Retail "],
   }
 
   unit_frames = []
-  missing_tabs = []
+  diagnostics = []
 
   for unit in tm["Unit Name"].unique():
     candidates = tab_aliases.get(unit, [unit, f"{unit} "])
     df_u = None
+    matched_tab = None
+
     for tab_name in candidates:
       try:
-        df_u = conn.read(worksheet=tab_name, ttl=300)
-        if df_u is not None and not df_u.dropna(how="all").empty:
+        temp = conn.read(worksheet=tab_name, ttl=60)
+        if temp is not None and not temp.dropna(how="all").empty:
+          df_u = temp
+          matched_tab = tab_name
           break
       except Exception:
         continue
 
     if df_u is None or df_u.dropna(how="all").empty:
-      missing_tabs.append(unit)
+      diagnostics.append({
+          "Unit": unit,
+          "Tab Found": "❌ Not Found",
+          "Sales Col": "-",
+          "Rows": 0,
+          "Detected Months": "-",
+          "Total Sales": 0.0,
+      })
       continue
 
     df_u = df_u.dropna(how="all").copy()
     df_u.columns = [str(c).strip() for c in df_u.columns]
 
-    if "Date" not in df_u.columns:
-      missing_tabs.append(f"{unit} (no Date col)")
+    # Locate Date column flexibly
+    date_col = next(
+        (c for c in df_u.columns if "date" in c.lower()), None
+    )
+    if date_col is None:
+      diagnostics.append({
+          "Unit": unit,
+          "Tab Found": f"⚠️ '{matched_tab}' (No Date col)",
+          "Sales Col": str(list(df_u.columns)),
+          "Rows": len(df_u),
+          "Detected Months": "-",
+          "Total Sales": 0.0,
+      })
       continue
 
-    # Drops sub-header rows like 'BOPP (Sq.Mtrs)' where Date is NaT
-    df_u["Date"] = parse_dates_clean(df_u["Date"])
-    df_u = df_u.dropna(subset=["Date"]).copy()
+    df_u["ParsedDate"] = parse_sheet_date_column(df_u[date_col])
+    df_u = df_u.dropna(subset=["ParsedDate"]).copy()
 
-    # Handle 'Sales Value' (Ruchi Packaging, Ammaa Traders) vs 'Sales' (all others)
+    # Locate Sales Value / Sales column flexibly (ignore 'Sales Unit')
     sales_col = None
-    for candidate_col in ["Sales Value", "Sales", "Sale Value"]:
-      if candidate_col in df_u.columns:
-        sales_col = candidate_col
+    for exact_try in ["Sales Value", "Sale Value", "Sales", "Sale"]:
+      match = next(
+          (c for c in df_u.columns if c.lower() == exact_try.lower()), None
+      )
+      if match:
+        sales_col = match
         break
+    if sales_col is None:
+      sales_col = next(
+          (
+              c
+              for c in df_u.columns
+              if "sale" in c.lower() and "unit" not in c.lower()
+          ),
+          None,
+      )
 
     if sales_col is None:
-      missing_tabs.append(f"{unit} (no Sales col)")
+      diagnostics.append({
+          "Unit": unit,
+          "Tab Found": f"⚠️ '{matched_tab}' (No Sales col)",
+          "Sales Col": str(list(df_u.columns)),
+          "Rows": len(df_u),
+          "Detected Months": "-",
+          "Total Sales": 0.0,
+      })
       continue
+
+    unit_col = next(
+        (
+            c
+            for c in df_u.columns
+            if "unit" in c.lower() or "qty" in c.lower()
+        ),
+        None,
+    )
 
     df_u["Sales_INR"] = clean_numeric(df_u[sales_col]).fillna(0.0)
     df_u["Sales_Units"] = (
-        clean_numeric(df_u["Sales Unit"]).fillna(0.0)
-        if "Sales Unit" in df_u.columns
-        else 0.0
+        clean_numeric(df_u[unit_col]).fillna(0.0) if unit_col else 0.0
     )
     df_u["Unit Name"] = unit
+    df_u["Date"] = df_u["ParsedDate"]
     df_u["YearMonth"] = df_u["Date"].dt.strftime("%Y-%m")
     df_u["Day"] = df_u["Date"].dt.day
+
+    detected_yms = ", ".join(sorted(df_u["YearMonth"].unique()))
+    diagnostics.append({
+        "Unit": unit,
+        "Tab Found": f"✅ '{matched_tab}'",
+        "Sales Col": sales_col,
+        "Rows": len(df_u),
+        "Detected Months": detected_yms,
+        "Total Sales": float(df_u["Sales_INR"].sum()),
+    })
 
     unit_frames.append(
         df_u[["Date", "YearMonth", "Day", "Unit Name", "Sales_INR", "Sales_Units"]]
@@ -178,18 +279,15 @@ def load_all_sheets():
           columns=["Date", "YearMonth", "Day", "Unit Name", "Sales_INR", "Sales_Units"]
       )
   )
-  return tm, sales_df, missing_tabs
+  return tm, sales_df, pd.DataFrame(diagnostics)
 
 
 with st.spinner("Syncing Target Master & all Unit tabs from Google Sheets..."):
-  tm_df, sales_df, missing_tabs = load_all_sheets()
+  tm_df, sales_df, diag_df = load_all_sheets()
 
 if tm_df.empty:
   st.error("No valid target rows found in the 'Target Master' tab.")
   st.stop()
-
-if missing_tabs:
-  st.warning(f"Note — Could not read tabs for: {', '.join(missing_tabs)}")
 
 # -----------------------------------------------------------------------------
 # 4. Top Filter Bar (Month Dropdown, Cut-Off Day Selector, Refresh)
@@ -202,7 +300,7 @@ month_options_df = (
 month_map = dict(zip(month_options_df["MonthLabel"], month_options_df["YearMonth"]))
 month_labels = list(month_map.keys())
 
-f1, f2, f3, f4 = st.columns([2, 2, 2, 1.2])
+f1, f2, f3, f4 = st.columns([2, 2.2, 2, 1.3])
 
 with f1:
   selected_month_label = st.selectbox("Select Month", month_labels, index=0)
@@ -211,7 +309,6 @@ with f1:
 sel_year, sel_month_num = map(int, selected_ym.split("-"))
 days_in_month = calendar.monthrange(sel_year, sel_month_num)[1]
 
-# Default cut-off day: today's day if inside selected month, else latest date with non-zero sales (or days_in_month)
 now = datetime.now()
 month_sales_all = sales_df[sales_df["YearMonth"] == selected_ym].copy()
 non_zero_days = month_sales_all.loc[month_sales_all["Sales_INR"] > 0, "Day"]
@@ -297,7 +394,6 @@ for _, trow in month_targets.iterrows():
 
 summary_df = pd.DataFrame(summary_rows)
 
-# Group Totals
 grp_monthly_target = summary_df["Monthly Sales Target (₹)"].sum()
 grp_expected_cutoff = summary_df[f"Expected Target (Day 1–{cutoff_day}) (₹)"].sum()
 grp_achieved_cutoff = summary_df[f"Achieved Sales (Day 1–{cutoff_day}) (₹)"].sum()
@@ -358,13 +454,11 @@ tab_summary, tab_units, tab_daily, tab_export = st.tabs([
     "📋 Daily Sales Ledger & Export",
 ])
 
-# --- TAB 1: Group & Unit Summary ---
 with tab_summary:
   st.subheader(
       f"Unit-Wise Target vs. Achievement — {selected_month_label} (Day 1 to Day {cutoff_day})"
   )
 
-  # Grouped Bar Chart: Expected vs Achieved up to Cutoff Day
   fig_comp = go.Figure()
   fig_comp.add_trace(
       go.Bar(
@@ -391,7 +485,6 @@ with tab_summary:
   )
   st.plotly_chart(fig_comp, use_container_width=True)
 
-  # Unit Performance Table
   display_sales_cols = [
       "Unit Name",
       "Monthly Sales Target (₹)",
@@ -416,7 +509,6 @@ with tab_summary:
       hide_index=True,
   )
 
-# --- TAB 2: Unit Volume Target Tracking ---
 with tab_units:
   st.subheader("Units with Volume (Unit) Targets")
   unit_vol_df = summary_df[summary_df["Monthly Unit Target"].notna()].copy()
@@ -444,7 +536,6 @@ with tab_units:
   else:
     st.info("No volume unit targets are configured for the selected filter.")
 
-# --- TAB 3: Daily Cumulative Pace ---
 with tab_daily:
   st.subheader(
       f"Daily Cumulative Sales vs. Pro-Rata Target Line ({selected_unit})"
@@ -499,7 +590,6 @@ with tab_daily:
   )
   st.plotly_chart(fig_line, use_container_width=True)
 
-# --- TAB 4: Daily Sales Ledger & Excel Export ---
 with tab_export:
   st.subheader(f"Daily Sales Entries — {selected_month_label}")
   ledger_view = month_sales_all[
@@ -526,6 +616,16 @@ with tab_export:
       ledger_view[["Date", "Unit Name", "Sales_INR", "Sales_Units"]].style.format(
           {"Sales_INR": "₹{:,.2f}", "Sales_Units": "{:,.2f}"}
       ),
+      use_container_width=True,
+      hide_index=True,
+  )
+
+# -----------------------------------------------------------------------------
+# 8. Live Sheet Sync Diagnostics (Verify Tab Connections & Detected Months)
+# -----------------------------------------------------------------------------
+with st.expander("🔍 Live Google Sheet Tab Connection & Date Diagnostics"):
+  st.dataframe(
+      diag_df.style.format({"Total Sales": "₹{:,.2f}"}),
       use_container_width=True,
       hide_index=True,
   )
